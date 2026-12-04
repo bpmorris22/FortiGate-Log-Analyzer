@@ -589,7 +589,12 @@ public static class FgEngine {
 
   /* ---------------- aggregates ---------------- */
   static Dictionary<string,FgAgg> FILES, COVER, COVERDAY, ADMSRC, ADMUSR, EVSUM, VPNSSL, VPNIPS, UAUTH, UAUTHSRC,
-    TDST, TSRC, TIN, TEXP, TSVC, TLAT, IPSA, APPA, WEBA, WEBC, SSLA, UTMO, IOCT, DEVS, TRFACT;
+    TDST, TSRC, TIN, TEXP, TSVC, TLAT, IPSA, APPA, WEBA, WEBC, SSLA, UTMO, IOCT, DEVS, TRFACT,
+    CRASH, ENDP, ANOM, SECR, FWHIST;
+  /* firmware seen in the logs (crash dumps, upgrade events): the newest one wins */
+  static string FWMODEL = "", FWVER = "", FWBUILD = "", FWSRC = ""; static long FWMS = 0;
+  static long SSLBAD = 0;
+  static Dictionary<string,bool> ANOMTL = new Dictionary<string,bool>();
   static FgList TL, ADMSESS, CFG, SYSNOT, VPNEV, AVL, IOCH;
   static List<object[]> BIG;
   static long BIGMIN = 0;
@@ -678,6 +683,8 @@ public static class FgEngine {
   public static string OutcomeName(int o){ return o == 1 ? "blocked" : (o == 2 ? "allowed" : "unknown"); }
   public static readonly Regex MALCAT = new Regex("malicious|phishing|spam|newly (observed|registered)|command and control|proxy avoidance|hacking|dynamic dns|spyware|botnet|crypto ?mining|unrated", RegexOptions.IgnoreCase | RegexOptions.Compiled);
   static bool RiskyApp(string cat){ return cat == "Remote.Access" || cat == "Proxy" || cat == "P2P"; }
+  /* application-control signatures for remote execution / lateral movement (same list as the viewer's REMOTE_EXEC_RE) */
+  public static readonly Regex REMEXEC = new Regex("WMI\\.DCERPC_Execute|Win32\\.Process|Service\\.Controller|PsExec|Windows\\.Powershell|PowerShell\\.Remoting|WinRM|Remote\\.Registry|DCOM\\.Execute|Task\\.Scheduler", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
   /* ---------------- key=value parser ---------------- */
   static readonly string[] STARTKEYS = { "date=", "logver=", "itime=", "eventtime=", "devname=", "logid=", "time=" };
@@ -751,9 +758,12 @@ public static class FgEngine {
     if(type == "traffic") Traffic(ms, sub, logid);
     else if(type == "event"){
       EventSummary(ms, sub, logid);
+      if(G("msg").IndexOf("build", StringComparison.Ordinal) >= 0) Firmware(ms);
       if(sub == "system") SystemEv(ms, logid);
       else if(sub == "vpn") VpnEv(ms, logid);
       else if(sub == "user") UserEv(ms, logid);
+      else if(sub == "endpoint") EndpointEv(ms, logid);
+      else if(sub == "security-rating") SecRatingEv(ms, logid);
       else if(Has("cfgpath")) ConfigEv(ms);
       else GenericNotable(ms, sub, logid);
     }
@@ -770,8 +780,78 @@ public static class FgEngine {
     "restart|reboot|shut ?down|upgrade|downgrade|firmware|image|restor|backup|password|ha |failover|fortiguard.*(fail|expir)|license|factory|cleared|disk.*format|admin.*(add|delet|creat)|(add|delet|creat).*admin|api|automation|script|debug|log.*(clear|disab|delet)",
     RegexOptions.IgnoreCase | RegexOptions.Compiled);
   static readonly Regex ROUTINE = new Regex(
-    "^(Disk log file deleted|Disk log rolled|DHCP statistics|Scanunit reloaded|FortiGate update succeeded|Automatic firmware upgrade was checking|NTP server status|Routing information changed|Seeding from entropy)",
+    "^(Disk log file deleted|Disk log rolled|DHCP statistics|Scanunit reloaded|FortiGate update succeeded|Automatic firmware upgrade was checking|NTP server status|Routing information changed|Seeding from entropy|PPP daemon (started|exited))",
     RegexOptions.IgnoreCase | RegexOptions.Compiled);
+  /* system events kept in the preview whatever their level: exports of the config / logs, crashes, firmware */
+  static readonly Regex SYSPRIO = new Regex(
+    "download|backed up|backup|restor|crash|firmware|upgrade|factory|log.*(clear|delet|disab)",
+    RegexOptions.IgnoreCase | RegexOptions.Compiled);
+  /* "FortiGate-100F v7.0.12,build0523b0523,230920" (crash dumps), "v7.2.8 build1639" (upgrade / boot messages) */
+  static readonly Regex FWRE = new Regex(
+    "(Forti(?:Gate|WiFi)[-_ ]?[A-Za-z0-9-]*)?[ ,:]*v(\\d+\\.\\d+\\.\\d+)[, ]*build ?(\\d+)",
+    RegexOptions.IgnoreCase | RegexOptions.Compiled);
+  /* every version is kept with when it was seen (FWHIST); an upgrade message "(v7.0.12,build0523 -> v7.0.17,build0682)"
+     touches both at the same moment, and the LAST version in the message is the one now running */
+  static void Firmware(long ms){
+    MatchCollection mc = FWRE.Matches(G("msg")); if(mc.Count == 0) return;
+    foreach(Match m in mc){
+      string ver = m.Groups[2].Value;
+      FgAgg h = Get(FWHIST, ver); h.Seen(ms); h.S0 = ver; h.S1 = m.Groups[3].Value; if(m.Groups[1].Value.Length > 0) h.S2 = m.Groups[1].Value.Trim(); h.Add(0, G("logdesc"));
+      if(m.Groups[1].Value.Length > 0) FWMODEL = m.Groups[1].Value.Trim();
+    }
+    if(ms < FWMS) return;
+    Match last = mc[mc.Count - 1];
+    FWMS = ms; FWVER = last.Groups[2].Value; FWBUILD = last.Groups[3].Value; FWSRC = G("logdesc");
+  }
+  /* daemon crashes: "Pid: 03100, application: sslvpnd, Firmware: ..., Signal 11 received, Backtrace: ..." - an sslvpnd
+     segfault is Fortinet's published exploitation indicator for the SSL-VPN heap overflows (CVE-2022-42475 and kin) */
+  static readonly Regex CRASHRE = new Regex("application: ?([A-Za-z0-9_.-]+)", RegexOptions.Compiled);
+  static readonly Regex SIGRE = new Regex("Signal (\\d+)", RegexOptions.Compiled);
+  static void CrashEv(long ms){
+    string msg = G("msg"); Match m = CRASHRE.Match(msg);
+    string app = m.Success ? m.Groups[1].Value : "(unknown)";
+    Match s = SIGRE.Match(msg);
+    FgAgg a = Get(CRASH, app); a.Seen(ms); a.S0 = app; if(a.S3.Length == 0 || ms >= a.Last) a.S3 = Clip(msg, 400);
+    a.Add(0, s.Success ? s.Groups[1].Value : "?"); if(ms > 0) a.Add(1, Ts(ms).Substring(0, 10));
+    Match f = FWRE.Match(msg); if(f.Success) a.Add(2, f.Groups[2].Value + " build" + f.Groups[3].Value);
+    bool vpn = app == "sslvpnd" || app == "httpsd" || app == "fgfmd" || app == "node";
+    Hit("crash." + (vpn ? "exposed" : "other"), ms, 1);
+    AddTl(ms, "crash", vpn ? "high" : "med", "Daemon crash: " + app + (s.Success ? " (signal " + s.Groups[1].Value + ")" : ""), "", "", Clip(msg, 300));
+  }
+  /* PPTP: authentication is logged by the PPP daemon in the SYSTEM log (user, remote = client address, assigned = tunnel IP).
+     Kept with the remote-access VPN logins; success counts in its own column (the VPN log's PPTP tunnel-up is the other
+     witness - counting both as tunnel-ups would double them when both logs are processed together) */
+  static readonly Regex PPPUSER = new Regex("User '([^']+)'", RegexOptions.Compiled);
+  static void PppEv(long ms, bool ok){
+    string user = G("user"), rem = G("remote");
+    if(user.Length == 0){ Match um = PPPUSER.Match(G("msg")); if(um.Success) user = um.Groups[1].Value; }   // failures name the user only in msg
+    FgAgg a = Get(VPNSSL, user + "|" + rem); a.Seen(ms); a.S0 = user; a.S1 = rem;
+    a.Add(0, G("assigned")); a.Add(2, "pptp");
+    if(ok){ a.C[6]++; a.Ok(ms); Hit("vpn.ppp.ok", ms, 1); }
+    else { a.C[1]++; a.Fail(ms); a.Add(1, Clip(G("msg"), 120)); Hit("vpn.ppp.fail", ms, 1); }
+    VPNEV.Add(ok, Ts(ms), "pptp", G("action"), user, rem, "", G("assigned"), "", ok ? "" : G("msg"), 0L, 0L, G("msg"));
+    if(ok) AddTl(ms, "vpn", "med", "PPTP login " + user, rem, user, G("assigned"));
+  }
+  /* FortiClient connections (event/endpoint): which device (hostname, client-side IP, FortiClient UID) each account
+     connected from - the device fingerprint of every remote-access session */
+  static void EndpointEv(long ms, string logid){
+    string user = G("user"), name = G("name"), act = G("action");
+    if(user.Length == 0 && name.Length == 0) return;
+    FgAgg a = Get(ENDP, user + "|" + name); a.Seen(ms); a.S0 = user; a.S1 = name;
+    if(act == "add") a.C[0]++; else if(act == "close") a.C[1]++;
+    a.Add(0, G("ip")); a.Add(1, G("fctuid")); a.Add(2, G("connection_type"));
+  }
+  /* FortiOS Security Rating audits (event/security-rating): the box's own posture score per report type */
+  static void SecRatingEv(long ms, string logid){
+    string rt = G("auditreporttype"); if(rt.Length == 0) rt = "(unknown)";
+    FgAgg a = Get(SECR, rt); a.Touch(ms); a.S0 = rt;
+    if(logid == "0110052001"){ a.C[7]++; return; }
+    a.N++;
+    double sc; bool hasSc = double.TryParse(G("auditscore"), NumberStyles.Float, CultureInfo.InvariantCulture, out sc);
+    long isc = hasSc ? (long)Math.Round(sc) : 0;
+    if(hasSc){ if(a.N == 1 || isc < a.C[5]) a.C[5] = isc; if(a.N == 1 || isc > a.C[6]) a.C[6] = isc; }
+    if(ms >= a.C[8]){ a.C[8] = ms; a.S1 = hasSc ? G("auditscore") : ""; a.C[0] = L("criticalcount"); a.C[1] = L("highcount"); a.C[2] = L("mediumcount"); a.C[3] = L("lowcount"); a.C[4] = L("passedcount"); }
+  }
 
   static void SystemEv(long ms, string logid){
     string action = G("action"), status = G("status"), logdesc = G("logdesc");
@@ -800,6 +880,9 @@ public static class FgEngine {
       string addr = G("addr"); if(addr.Length > 0){ FgAgg s = Get(ADMSRC, addr); s.Seen(ms); s.S0 = addr; s.C[4]++; }
       return;
     }
+    if(logid == "0100032546" || logdesc == "Application crashed"){ CrashEv(ms); return; }
+    if(logid == "0100029002" || logdesc == "PPP authentication successful"){ PppEv(ms, true); return; }
+    if(logid == "0100029003" || logdesc == "PPP authentication failed"){ PppEv(ms, false); return; }
     GenericNotable(ms, "system", logid);
   }
   static void GenericNotable(long ms, string sub, string logid){
@@ -813,7 +896,7 @@ public static class FgEngine {
     bool lv = level == "emergency" || level == "alert" || level == "critical";
     bool usr = user.Length > 0 && user != "system" && user != "N/A";
     if(!(lv || usr || NOTABLE.IsMatch(logdesc) || NOTABLE.IsMatch(G("action")))) return;
-    SYSNOT.Add(lv, Ts(ms), sub, logid, logdesc, level, user, G("ui").Length > 0 ? G("ui") : G("srcip"), G("action"), G("msg"));
+    SYSNOT.Add(lv || SYSPRIO.IsMatch(logdesc) || SYSPRIO.IsMatch(hm), Ts(ms), sub, logid, logdesc, level, user,G("ui").Length > 0 ? G("ui") : G("srcip"), G("action"), G("msg"));
     AddTl(ms, "system", lv ? "med" : "", logdesc + (user.Length > 0 ? " (" + user + ")" : ""), G("srcip"), user, G("msg"));
   }
   static readonly Regex RISKYCFG = new Regex(
@@ -829,17 +912,25 @@ public static class FgEngine {
   static void VpnEv(long ms, string logid){
     string action = G("action"), ttype = G("tunneltype"), remip = G("remip"), user = G("user"), logdesc = G("logdesc");
     bool ssl = ttype.StartsWith("ssl") || action.StartsWith("ssl-") || logid.StartsWith("010103942") || logid.StartsWith("010103994");
-    if(ssl){
+    /* PPTP / L2TP are remote-access user VPNs too (logid 01010400xx) - they used to fall into the IPsec branch */
+    bool pptp = !ssl && (ttype == "pptp" || ttype == "l2tp" || logid.StartsWith("01010400"));
+    if(ssl || pptp){
+      string kind = ssl ? "ssl" : (ttype.Length > 0 ? ttype : "pptp");
       if(user.Length == 0) user = G("xauthuser");
+      if(pptp && user.Length == 0){   // PPTP client connect / disconnect carry no user - event stream only
+        VPNEV.Add(false, Ts(ms), kind, action, "", remip, G("srccountry"), G("assignip"), G("vpntunnel"), G("reason"), L("sentbyte"), L("rcvdbyte"), G("msg"));
+        return;
+      }
       FgAgg a = Get(VPNSSL, user + "|" + remip); a.Seen(ms); a.S0 = user; a.S1 = remip; a.S2 = G("srccountry"); if(a.S2.Length == 0) a.S2 = G("remcountry");
       a.Add(0, G("tunnelip")); a.Add(1, G("reason")); a.Add(2, ttype); a.Add(3, G("group"));
       string sev = "";
-      if(action == "tunnel-up"){ a.C[0]++; a.Ok(ms); sev = "med"; Hit("vpn.ssl.up", ms, 1); }
-      else if(action == "ssl-login-fail" || G("status") == "failure"){ a.C[1]++; a.Fail(ms); Hit("vpn.ssl.fail", ms, 1); }
+      if(pptp) a.Add(2, kind);
+      if(action == "tunnel-up"){ a.C[0]++; a.Ok(ms); sev = "med"; Hit(ssl ? "vpn.ssl.up" : "vpn.pptp.up", ms, 1); }
+      else if(action == "ssl-login-fail" || G("status") == "failure"){ a.C[1]++; a.Fail(ms); Hit(ssl ? "vpn.ssl.fail" : "vpn.ppp.fail", ms, 1); }
       else if(action == "tunnel-down"){ a.C[2]++; a.C[3] += L("sentbyte"); a.C[4] += L("rcvdbyte"); }
       else a.C[5]++;
-      VPNEV.Add(action == "tunnel-up", Ts(ms), "ssl", action, user, remip, a.S2, G("tunnelip"), G("vpntunnel"), G("reason"), L("sentbyte"), L("rcvdbyte"), G("msg"));
-      if(action == "tunnel-up" || action == "tunnel-down") AddTl(ms, "vpn", sev, "SSL-VPN " + action + " " + user, remip, user, G("tunnelip") + " " + G("srccountry"));
+      VPNEV.Add(action == "tunnel-up", Ts(ms), kind, action, user, remip, a.S2, G("tunnelip"), G("vpntunnel"), G("reason"), L("sentbyte"), L("rcvdbyte"), G("msg"));
+      if(action == "tunnel-up" || action == "tunnel-down") AddTl(ms, "vpn", sev, (ssl ? "SSL-VPN " : kind.ToUpperInvariant() + " ") + action + " " + user, remip, user, G("tunnelip") + " " + G("srccountry"));
       return;
     }
     string tun = G("vpntunnel"); if(tun.Length == 0) tun = "(no tunnel matched)";
@@ -889,6 +980,9 @@ public static class FgEngine {
        side - internal. Otherwise fall back to the address class and count the session as fallback-classified. */
     bool vpn = G("vpntype").Length > 0;
     int rs = RoleNet(G("srcintfrole"), G("srcintf")), rd = RoleNet(G("dstintfrole"), G("dstintf"));
+    /* local-in / local-out traffic: the firewall's own side is the VDOM ("root") or "unknown0" with role undefined -
+       that end is the firewall itself, not an unknown network, so it needs no address-class guess */
+    if(sub == "local"){ if(rs < 0 && FwSelf(G("srcintf"))) rs = 0; if(rd < 0 && FwSelf(G("dstintf"))) rd = 0; }
     bool fb = false;
     bool fromNet = rs >= 0 ? rs == 1 : (vpn ? false : FallbackPub(src, ref fb));
     bool toNet = rd >= 0 ? rd == 1 : (vpn ? false : FallbackPub(dst, ref fb));
@@ -937,6 +1031,7 @@ public static class FgEngine {
     }
   }
   static bool FallbackPub(string ip, ref bool fb){ fb = true; return IsPublic(ip); }
+  static bool FwSelf(string intf){ string vd = G("vd"); return intf.Length > 0 && ((vd.Length > 0 && intf == vd) || intf == "root" || intf.StartsWith("unknown", StringComparison.OrdinalIgnoreCase)); }
   static string ProtoName(string p){ if(p == "6") return "tcp"; if(p == "17") return "udp"; if(p == "1") return "icmp"; if(p == "58") return "icmp6"; return p.Length > 0 ? "p" + p : "?"; }
   static void Big(long ms, string src, string dst, string pp, string service, string app, long s, long r, long dur, string act, string pol, string user, string ctry){
     if(BIG.Count >= 500 && s <= BIGMIN) return;
@@ -967,7 +1062,7 @@ public static class FgEngine {
     if(sub == "app-ctrl"){
       string app = G("app"), cat = G("appcat");
       FgAgg a = Get(APPA, app + "|" + src); a.Seen(ms); a.S0 = app; a.S1 = src; a.S2 = cat; a.S3 = G("apprisk");
-      a.C[oc]++; a.Add(0, act); a.Add(1, dst); a.Add(2, user); a.Add(3, G("dstport")); a.Add(4, G("dstcountry"));
+      a.C[oc]++; a.Add(0, act); a.Add(1, dst); a.Add(2, user); a.Add(3, G("dstport")); a.Add(4, G("dstcountry")); a.Add(5, G("srcintf"));
       if(RiskyApp(cat)){ if(oc == 1) APPB++; else if(oc == 2) APPA_++; else APPU++; Hit(oc == 1 ? "app.risky.blocked" : (oc == 2 ? "app.risky.allowed" : "app.risky.unknown"), ms, 1); }
       if((a.N == 1 || (oc != 1 && a.C[2] + a.C[0] == 1)) && (RiskyApp(cat) || G("apprisk") == "critical"))
         AddTl(ms, "app", oc == 1 ? "" : "med", cat + ": " + app + " (" + act + ")" + (a.N == 1 ? " first seen" : " first allowed"), src, user, dst);
@@ -986,8 +1081,25 @@ public static class FgEngine {
     if(sub == "ssl"){
       string sni = G("sni"); if(sni.Length == 0) sni = G("hostname");
       string es = G("eventsubtype"); if(es.Length == 0) es = G("eventtype");
-      FgAgg a = Get(SSLA, es + "|" + sni + "|" + act); a.Seen(ms); a.S0 = es; a.S1 = sni; a.S2 = act; a.S3 = Clip(G("msg"), 200);
-      a.Add(0, src); a.Add(1, dst); a.Add(2, G("dstcountry"));
+      string cdesc = G("certdesc");
+      FgAgg a = Get(SSLA, es + "|" + sni + "|" + act + "|" + cdesc); a.Seen(ms); a.S0 = es; a.S1 = sni; a.S2 = act; a.S3 = Clip(G("msg"), 200); a.S4 = cdesc;
+      a.Add(0, src); a.Add(1, dst); a.Add(2, G("dstcountry")); a.Add(3, G("certhash")); a.Add(4, user); a.Add(5, G("dstport"));
+      /* a server certificate on FortiGuard's blocklist (certdesc names the family, e.g. "Ransomware C&C") */
+      if(es == "certificate-blacklisted" || cdesc.Length > 0){
+        SSLBAD++; Hit("ssl.badcert", ms, 1);
+        if(a.N <= 20) AddTl(ms, "ssl", "high", "Blocklisted server certificate" + (cdesc.Length > 0 ? " (" + cdesc + ")" : "") + " " + dst + " (" + act + ")", src, user, G("certhash"));
+      }
+      return;
+    }
+    if(sub == "anomaly" || type == "anomaly"){
+      /* DoS-policy anomalies: per attack, target and port. count= is how many times the condition repeated since the
+         previous log line, so Repeats is the volume; action detected = DoS policy in monitor mode, nothing mitigated */
+      string atk = G("attack"); if(atk.Length == 0) atk = Clip(G("msg"), 80);
+      FgAgg a = Get(ANOM, atk + "|" + dst + "|" + G("dstport")); a.Seen(ms); a.S0 = atk; a.S1 = dst; a.S2 = G("dstport"); a.S3 = G("service");
+      a.C[oc]++; long rep = L("count"); a.C[3] += rep > 0 ? rep : 1;
+      a.Add(0, src); a.Add(1, G("srccountry")); a.Add(2, act); a.Add(3, G("policyid")); a.Add(4, G("srcintf"));
+      Hit(oc == 1 ? "anom.blocked" : (oc == 2 ? "anom.detected" : "anom.unknown"), ms, 1);
+      if(!ANOMTL.ContainsKey(atk)){ ANOMTL[atk] = true; AddTl(ms, "anomaly", "med", "DoS anomaly first seen: " + atk + " (" + act + ")", src, user, dst + ":" + G("dstport")); }
       return;
     }
     string what = G("attack"); if(what.Length == 0) what = G("qname"); if(what.Length == 0) what = G("hostname"); if(what.Length == 0) what = Clip(G("msg"), 160);
@@ -1073,6 +1185,8 @@ public static class FgEngine {
     TSVC = new Dictionary<string,FgAgg>(); TLAT = new Dictionary<string,FgAgg>(); IPSA = new Dictionary<string,FgAgg>(); APPA = new Dictionary<string,FgAgg>();
     WEBA = new Dictionary<string,FgAgg>(); WEBC = new Dictionary<string,FgAgg>(); SSLA = new Dictionary<string,FgAgg>(); UTMO = new Dictionary<string,FgAgg>();
     IOCT = new Dictionary<string,FgAgg>(); DEVS = new Dictionary<string,FgAgg>(); TRFACT = new Dictionary<string,FgAgg>();
+    CRASH = new Dictionary<string,FgAgg>(); ENDP = new Dictionary<string,FgAgg>(StringComparer.OrdinalIgnoreCase); ANOM = new Dictionary<string,FgAgg>(); SECR = new Dictionary<string,FgAgg>(); FWHIST = new Dictionary<string,FgAgg>();
+    FWMODEL = ""; FWVER = ""; FWBUILD = ""; FWSRC = ""; FWMS = 0; SSLBAD = 0; ANOMTL.Clear();
     BIG = new List<object[]>(); SER.Clear();
     if(!Directory.Exists(outDir)) Directory.CreateDirectory(outDir);
     TL = new FgList("timeline", outDir, stamp, "Time_UTC", "Category", "Severity", "Summary", "Src", "User", "Detail");
@@ -1158,7 +1272,14 @@ public static class FgEngine {
     sb.Append(",\"webBad\":{\"blocked\":").Append(WEBB).Append(",\"allowed\":").Append(WEBA_).Append(",\"unknown\":").Append(WEBU).Append("}");
     sb.Append(",\"appRisky\":{\"blocked\":").Append(APPB).Append(",\"allowed\":").Append(APPA_).Append(",\"unknown\":").Append(APPU).Append("}");
     sb.Append(",\"ipsHigh\":{\"blocked\":").Append(IPSHB).Append(",\"allowed\":").Append(IPSHA).Append(",\"unknown\":").Append(IPSHU).Append("}");
-    sb.Append(",\"configRisky\":").Append(CFGRISKY).Append(",\"roleFallbackSessions\":").Append(ROLEFALLBACK).Append("}");
+    sb.Append(",\"configRisky\":").Append(CFGRISKY).Append(",\"roleFallbackSessions\":").Append(ROLEFALLBACK).Append(",\"sslBadCert\":").Append(SSLBAD).Append("}");
+    sb.Append(",\"firmware\":{\"model\":").Append(J(FWMODEL)).Append(",\"version\":").Append(J(FWVER)).Append(",\"build\":").Append(J(FWBUILD)).Append(",\"seenUtc\":").Append(J(Ts(FWMS))).Append(",\"source\":").Append(J(FWSRC));
+    { List<FgAgg> hs = new List<FgAgg>(FWHIST.Values); hs.Sort(delegate(FgAgg x, FgAgg y){ int c = x.First.CompareTo(y.First); return c != 0 ? c : x.Last.CompareTo(y.Last); });
+      sb.Append(",\"history\":["); for(int i = 0; i < hs.Count; i++){ if(i > 0) sb.Append(",");
+        sb.Append("{\"version\":").Append(J(hs[i].S0)).Append(",\"build\":").Append(J(hs[i].S1)).Append(",\"model\":").Append(J(hs[i].S2)).Append(",\"lines\":").Append(hs[i].N)
+          .Append(",\"firstUtc\":").Append(J(Ts(hs[i].First))).Append(",\"lastUtc\":").Append(J(Ts(hs[i].Last))).Append(",\"sources\":").Append(J(hs[i].List(0))).Append("}"); }
+      sb.Append("]"); }
+    sb.Append("}");
     sb.Append(",\"timeseries\":{\"bucketMs\":3600000,\"series\":{");
     { bool fs1 = true; List<string> names = new List<string>(SER.Keys); names.Sort(StringComparer.Ordinal);
       foreach(string nm in names){ if(!fs1) sb.Append(","); fs1 = false; sb.Append(J(nm)).Append(":[");
@@ -1245,9 +1366,24 @@ public static class FgEngine {
     foreach(FgAgg a in EVSUM.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.S3, Ts(a.First), Ts(a.Last), a.S4);
     t.Sort(); T.Add(t);
 
-    t = new FgTable("vpn_ssl", 3, "User", "RemoteIP", "Country", "TunnelUp", "LoginFail", "FailsIn24hBeforeUp", "TunnelDown", "BytesSent", "BytesRcvd", "Other", "TunnelIPs", "Reasons", "TunnelTypes", "Groups", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in VPNSSL.Values) t.Add(a.S0, a.S1, a.S2, a.C[0], a.C[1], a.FailsBeforeOk(), a.C[2], a.C[3], a.C[4], a.C[5], a.List(0), a.Top(1, 4), a.List(2), a.List(3), Ts(a.First), Ts(a.Last));
-    t.SortCol2 = 4; t.Sort(); { int up = t.Ix("TunnelUp"); t.Prio = delegate(object[] r){ return Lg(r, up) > 0; }; } T.Add(t);
+    t = new FgTable("vpn_ssl", 3, "User", "RemoteIP", "Country", "TunnelUp", "LoginFail", "FailsIn24hBeforeUp", "TunnelDown", "BytesSent", "BytesRcvd", "Other", "TunnelIPs", "Reasons", "TunnelTypes", "Groups", "PPPAuthOK", "First_UTC", "Last_UTC");
+    foreach(FgAgg a in VPNSSL.Values) t.Add(a.S0, a.S1, a.S2, a.C[0], a.C[1], a.FailsBeforeOk(), a.C[2], a.C[3], a.C[4], a.C[5], a.List(0), a.Top(1, 4), a.List(2), a.List(3), a.C[6], Ts(a.First), Ts(a.Last));
+    t.SortCol2 = 4; t.Sort(); { int up = t.Ix("TunnelUp"), pp = t.Ix("PPPAuthOK"); t.Prio = delegate(object[] r){ return Lg(r, up) > 0 || Lg(r, pp) > 0; }; } T.Add(t);
+
+    t = new FgTable("vpn_endpoints", 2, "User", "Hostname", "Connections", "Closes", "ClientIPs", "TopClientIPs", "PublicClientIP", "FctUIDs", "ConnTypes", "First_UTC", "Last_UTC");
+    foreach(FgAgg a in ENDP.Values){
+      string pub = ""; if(a.T[0] != null) foreach(string ip in a.T[0].Keys) if(IsPublic(ip)){ pub = pub.Length > 0 ? pub + ", " + ip : ip; }
+      t.Add(a.S0, a.S1, a.C[0], a.C[1], a.Distinct(0), a.Top(0, 4), pub, a.List(1), a.List(2), Ts(a.First), Ts(a.Last));
+    }
+    t.Sort(); T.Add(t);
+
+    t = new FgTable("app_crashes", 1, "Application", "Crashes", "Signals", "Days", "Firmware", "SampleMessage", "First_UTC", "Last_UTC");
+    foreach(FgAgg a in CRASH.Values) t.Add(a.S0, a.N, a.Top(0, 4), a.Top(1, 10), a.List(2), a.S3, Ts(a.First), Ts(a.Last));
+    t.Sort(); T.Add(t);
+
+    t = new FgTable("security_rating", 1, "ReportType", "Audits", "LatestScore", "LatestCritical", "LatestHigh", "LatestMedium", "LatestLow", "LatestPassed", "MinScore", "MaxScore", "ResultChanges", "Latest_UTC", "First_UTC", "Last_UTC");
+    foreach(FgAgg a in SECR.Values) t.Add(a.S0, a.N, a.S1, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.C[5], a.C[6], a.C[7], Ts(a.C[8]), Ts(a.First), Ts(a.Last));
+    t.Sort(); T.Add(t);
 
     t = new FgTable("vpn_ipsec", 4, "Tunnel", "RemoteIP", "Country", "LocalIP", "Phase1Err", "Phase1OK", "SAInstalled", "TunnelUp", "TunnelDown", "MaxStatSent", "MaxStatRcvd", "OtherErr", "Reasons", "XauthUsers", "Lines", "First_UTC", "Last_UTC");
     foreach(FgAgg a in VPNIPS.Values) t.Add(a.S0, a.S1, a.S2, a.S3, a.C[1], a.C[0], a.C[2], a.C[3], a.C[4], a.C[5], a.C[6], a.C[7], a.Top(0, 4), a.List(1), a.N, Ts(a.First), Ts(a.Last));
@@ -1297,9 +1433,9 @@ public static class FgEngine {
     foreach(FgAgg a in IPSA.Values) t.Add(a.S0, a.S4, a.S1, a.S2, a.S3, a.N, a.C[1], a.C[2], a.C[0], a.List(0), a.List(1), a.List(2), a.List(3), a.List(5), a.List(4), Ts(a.First), Ts(a.Last));
     t.Sort(); { int al = t.Ix("Allowed"), un = t.Ix("UnknownOutcome"), sv = t.Ix("Severity"); t.Prio = delegate(object[] r){ return Lg(r, al) + Lg(r, un) > 0 || St(r, sv) == "critical" || St(r, sv) == "high"; }; } T.Add(t);
 
-    t = new FgTable("utm_app", 4, "App", "Category", "Risk", "SrcIP", "Count", "Blocked", "Allowed", "UnknownOutcome", "Actions", "Destinations", "TopDestinations", "Users", "Ports", "Countries", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in APPA.Values) t.Add(a.S0, a.S2, a.S3, a.S1, a.N, a.C[1], a.C[2], a.C[0], a.List(0), a.Distinct(1), a.Top(1, 3), a.Top(2, 3), a.Top(3, 4), a.Top(4, 4), Ts(a.First), Ts(a.Last));
-    t.Sort(); { int ca = t.Ix("Category"); t.Prio = delegate(object[] r){ return RiskyApp(St(r, ca)); }; } T.Add(t);
+    t = new FgTable("utm_app", 4, "App", "Category", "Risk", "SrcIP", "Count", "Blocked", "Allowed", "UnknownOutcome", "Actions", "Destinations", "TopDestinations", "Users", "Ports", "Countries", "Interfaces", "First_UTC", "Last_UTC");
+    foreach(FgAgg a in APPA.Values) t.Add(a.S0, a.S2, a.S3, a.S1, a.N, a.C[1], a.C[2], a.C[0], a.List(0), a.Distinct(1), a.Top(1, 3), a.Top(2, 3), a.Top(3, 4), a.Top(4, 4), a.List(5), Ts(a.First), Ts(a.Last));
+    t.Sort(); { int ca = t.Ix("Category"), ap = t.Ix("App"), ds = t.Ix("Destinations"); t.Prio = delegate(object[] r){ return RiskyApp(St(r, ca)) || REMEXEC.IsMatch(St(r, ap)) || (St(r, ap) == "Ping" && Lg(r, ds) >= 50); }; } T.Add(t);
 
     t = new FgTable("utm_web", 3, "Hostname", "Category", "SrcIP", "Count", "Blocked", "Allowed", "UnknownOutcome", "Actions", "Users", "Countries", "Profiles", "SampleURL", "First_UTC", "Last_UTC");
     foreach(FgAgg a in WEBA.Values) t.Add(a.S0, a.S2, a.S1, a.N, a.C[1], a.C[2], a.C[0], a.List(0), a.Top(1, 3), a.List(2), a.List(3), a.S3, Ts(a.First), Ts(a.Last));
@@ -1309,9 +1445,13 @@ public static class FgEngine {
     foreach(FgAgg a in WEBC.Values) t.Add(a.S0, a.S1, a.N, a.Distinct(0), a.Distinct(1), a.Top(0, 6), Ts(a.First), Ts(a.Last));
     t.Sort(); T.Add(t);
 
-    t = new FgTable("utm_ssl", 3, "EventSubtype", "SNI_Host", "Action", "Count", "Sources", "TopSources", "Destinations", "Countries", "SampleMessage", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in SSLA.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.Distinct(0), a.Top(0, 3), a.Distinct(1), a.Top(2, 3), a.S3, Ts(a.First), Ts(a.Last));
-    t.Sort(); T.Add(t);
+    t = new FgTable("utm_ssl", 3, "EventSubtype", "SNI_Host", "Action", "Count", "Sources", "TopSources", "Destinations", "Countries", "SampleMessage", "CertDesc", "CertHashes", "TopDestinations", "Users", "Ports", "First_UTC", "Last_UTC");
+    foreach(FgAgg a in SSLA.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.Distinct(0), a.Top(0, 3), a.Distinct(1), a.Top(2, 3), a.S3, a.S4, a.List(3), a.Top(1, 4), a.Top(4, 4), a.List(5), Ts(a.First), Ts(a.Last));
+    t.Sort(); { int es = t.Ix("EventSubtype"), cd = t.Ix("CertDesc"); t.Prio = delegate(object[] r){ return St(r, es) == "certificate-blacklisted" || St(r, cd).Length > 0; }; } T.Add(t);
+
+    t = new FgTable("utm_anomaly", 4, "Attack", "DstIP", "DstPort", "Service", "Events", "Repeats", "Blocked", "DetectedOnly", "UnknownOutcome", "Sources", "TopSources", "Countries", "Actions", "Policies", "Interfaces", "First_UTC", "Last_UTC");
+    foreach(FgAgg a in ANOM.Values) t.Add(a.S0, a.S1, a.S2, a.S3, a.N, a.C[3], a.C[1], a.C[2], a.C[0], a.Distinct(0), a.Top(0, 4), a.Top(1, 4), a.List(2), a.List(3), a.List(4), Ts(a.First), Ts(a.Last));
+    t.Sort(); { int dt = t.Ix("DetectedOnly"); t.Prio = delegate(object[] r){ return Lg(r, dt) > 0; }; } T.Add(t);
 
     t = new FgTable("utm_other", 5, "Type", "EventType", "What", "Action", "Category_Severity", "Count", "Sources", "TopSources", "Destinations", "Users", "First_UTC", "Last_UTC");
     foreach(FgAgg a in UTMO.Values) t.Add(a.S0, a.S1, a.S2, a.S3, a.S4, a.N, a.Distinct(0), a.Top(0, 4), a.Top(1, 4), a.Top(2, 3), Ts(a.First), Ts(a.Last));
@@ -1389,7 +1529,7 @@ function bootLog(msg){
 window.onerror=function(msg,url,line){ bootLog("ONERROR line "+line+": "+msg); return false; };
 bootLog("script top-level reached");
 
-var APP_VERSION = "0.3.0";
+var APP_VERSION = "0.4.0";
 var APP_NAME = "FortiGate-Log-Analyzer";
 var MAXROWS = 6000;
 var DATA = null;                 // the loaded engine JSON
@@ -1751,6 +1891,38 @@ var MAL_CAT_RE=/malicious|phishing|spam|newly (observed|registered)|command and 
 var RISKY_APPCAT={"Remote.Access":1,"Proxy":1,"P2P":1};
 var SUS_PORTS={"4444":1,"1337":1,"31337":1,"6666":1,"6667":1,"9001":1,"9030":1,"8888":1,"5555":1,"1080":1,"3128":1};
 var GB=1073741824, MB100=104857600;
+/* shared / built-in / test account names: a remote-access login with one of these cannot be tied to a person */
+var GENERIC_RE=/^(guest|guests|test\d*|testuser\d*|tester|demo|temp|tmp|admin\d*|administrator|administrador|root|user\d*|usuario|support|soporte|helpdesk|vpn|vpnuser|vpn_user|scanner|default|public|anonymous|service|svc|backup|info|office|reception|recepcion|testcreds|ftpuser|operator|sysadmin|it|itadmin|sistemas|invitado)$/i;
+/* application-control signatures for remote execution / lateral movement (same list as the engine's REMEXEC) */
+var REMOTE_EXEC_RE=/WMI\.DCERPC_Execute|Win32\.Process|Service\.Controller|PsExec|Windows\.Powershell|PowerShell\.Remoting|WinRM|Remote\.Registry|DCOM\.Execute|Task\.Scheduler/i;
+/* Windows default host names: WIN- + 11 (Server / unattended installs - typical of rented VPS) and DESKTOP- + 7 (client) */
+var WIN_DEFAULT_RE=/^WIN-[A-Z0-9]{11}$/i, DESKTOP_DEFAULT_RE=/^(DESKTOP|LAPTOP)-[A-Z0-9]{7}$/i;
+/* daemons that face the network: a crash in one of them can be an exploitation attempt */
+var EXPOSED_DAEMON_RE=/^(sslvpnd|httpsd|fgfmd|node|sshd|miglogd)$/;
+/* FortiOS CVEs exploited in the wild (CISA KEV) - per branch: [branch, first vulnerable, first fixed or "" = no fix in the branch].
+   From Fortinet PSIRT advisories; always confirm the exact build against the advisory. */
+var FW_CVES=[
+  {id:"CVE-2018-13379", what:"SSL-VPN path traversal - reads the session file with VPN users' credentials", vpn:1,
+   r:[["5.4","5.4.6","5.4.13"],["5.6","5.6.3","5.6.8"],["6.0","6.0.0","6.0.5"]]},
+  {id:"CVE-2022-40684", what:"admin interface authentication bypass (HTTP/HTTPS management)", vpn:0,
+   r:[["7.0","7.0.0","7.0.7"],["7.2","7.2.0","7.2.2"]]},
+  {id:"CVE-2022-42475", what:"sslvpnd heap overflow - unauthenticated remote code execution; sslvpnd crashes are its published indicator", vpn:1,
+   r:[["6.0","6.0.0","6.0.16"],["6.2","6.2.0","6.2.12"],["6.4","6.4.0","6.4.11"],["7.0","7.0.0","7.0.9"],["7.2","7.2.0","7.2.3"]]},
+  {id:"CVE-2023-27997", what:"SSL-VPN pre-auth heap overflow (XORtigate) - remote code execution", vpn:1,
+   r:[["6.0","6.0.0","6.0.17"],["6.2","6.2.0","6.2.14"],["6.4","6.4.0","6.4.13"],["7.0","7.0.0","7.0.12"],["7.2","7.2.0","7.2.5"]]},
+  {id:"CVE-2024-21762", what:"sslvpnd out-of-bounds write - unauthenticated remote code execution", vpn:1,
+   r:[["6.0","6.0.0",""],["6.2","6.2.0","6.2.16"],["6.4","6.4.0","6.4.15"],["7.0","7.0.0","7.0.14"],["7.2","7.2.0","7.2.7"],["7.4","7.4.0","7.4.3"]]},
+  {id:"CVE-2024-23113", what:"fgfmd format string - unauthenticated remote code execution (FGFM port 541)", vpn:0,
+   r:[["7.0","7.0.0","7.0.14"],["7.2","7.2.0","7.2.7"],["7.4","7.4.0","7.4.3"]]},
+  {id:"CVE-2024-55591", what:"Node.js websocket authentication bypass to super_admin (management interface)", vpn:0,
+   r:[["7.0","7.0.0","7.0.17"]]}
+];
+function verCmp(a,b){ var x=String(a).split("."), y=String(b).split("."); for(var i=0;i<3;i++){ var d=(+x[i]||0)-(+y[i]||0); if(d) return d<0?-1:1; } return 0; }
+function fwCves(ver){ var out=[]; if(!/^\d+\.\d+\.\d+$/.test(ver||"")) return out; var br=ver.split(".").slice(0,2).join(".");
+  for(var i=0;i<FW_CVES.length;i++){ var c=FW_CVES[i]; for(var j=0;j<c.r.length;j++){ var g=c.r[j]; if(g[0]!==br) continue;
+    if(verCmp(ver,g[1])>=0 && (!g[2] || verCmp(ver,g[2])<0)) out.push({id:c.id, what:c.what, vpn:c.vpn, fix:g[2]||("none in "+br+" - upgrade the branch")}); } }
+  return out; }
+var ENDP_HOSTUSERS={};
 /* forward proxy / SASE egress: upload volume there is the whole org's web traffic, not one host's exfiltration */
 var SASE_RE=/zscaler|netskope|umbrella|forcepoint|prisma[ ._-]?access|cato[ ._-]?networks|iboss|menlo|skyhigh|cloudflare[ ._-]?(warp|gateway|one)/i;
 var FINDINGS=[];
@@ -1784,19 +1956,41 @@ var RULES={
     if(k===3) T.push([3,"ACCOUNT-CHANGE"]); else if(k===2) T.push([2,"SECURITY-CONFIG"]);
     if(m && isPublicIp(m[1])) T.push([3,"FROM-INTERNET"]);
     if(/^log\./i.test(v(t,r,"CfgPath")) && (/delete/i.test(v(t,r,"Action")) || /status\[enable->disable\]|(logtraffic|filter|severity)\[[^\]]*->(disable|none|critical|emergency)\]/i.test(v(t,r,"CfgAttr")))) T.push([3,"LOGGING-OFF"]);
-    if(/logtraffic\[[^\]]*->disable\]/i.test(v(t,r,"CfgAttr"))) T.push([2,"POLICY-LOGGING-OFF"]); },
-  system_notable:function(t,r,T){ var lv=v(t,r,"Level");
+    if(/logtraffic\[[^\]]*->disable\]/i.test(v(t,r,"CfgAttr"))) T.push([2,"POLICY-LOGGING-OFF"]);
+    if(/two-factor\[[^\]]*->disable\]/i.test(v(t,r,"CfgAttr"))) T.push([3,"MFA-DISABLED"]);
+    if(/^(system\.admin|user\.local|system\.api-user)$/i.test(v(t,r,"CfgPath"))){ var ac=v(t,r,"Action");
+      if(/^Add$/i.test(ac) && /accprofile\[super_admin\]/i.test(v(t,r,"CfgAttr"))) T.push([3,"SUPER-ADMIN-CREATED"]);
+      else { var at={add:"ACCOUNT-ADDED", "delete":"ACCOUNT-DELETED", rename:"ACCOUNT-RENAMED"}[String(ac).toLowerCase()]; if(at) T.push([2,at]); } } },
+  system_notable:function(t,r,T){ var lv=v(t,r,"Level"), m=v(t,r,"Message");
+    if(/config(uration)? file has been downloaded/i.test(m)) T.push([2,"CONFIG-EXPORT"]);
+    else if(/downloaded the .* logs|log file downloaded/i.test(m+" "+v(t,r,"LogDesc"))) T.push([1,"LOG-EXPORT"]);
     if(/emergency|alert|critical/.test(lv)) T.push([2,lv.toUpperCase()]);
     if(/firmware|upgrade|downgrade|image/i.test(v(t,r,"LogDesc"))) T.push([2,"FIRMWARE"]);
     if(/(log|disk).*(clear|delet|format)/i.test(v(t,r,"LogDesc")) && v(t,r,"User")) T.push([3,"LOG-TAMPER"]); },
   event_summary:function(t,r,T){ if(/emergency|alert|critical/.test(v(t,r,"Level"))) T.push([1,v(t,r,"Level").toUpperCase()]); },
-  vpn_ssl:function(t,r,T){ var up=n(t,r,"TunnelUp"), fl=n(t,r,"LoginFail");
+  vpn_ssl:function(t,r,T){ var up=n(t,r,"TunnelUp")+n(t,r,"PPPAuthOK"), fl=n(t,r,"LoginFail");
     if(up>0 && n(t,r,"FailsIn24hBeforeUp")>=5) T.push([3,"FAIL-THEN-SUCCESS"]); if(fl>=20) T.push([2,"BRUTE-FORCE"]);
+    if(up>0 && GENERIC_RE.test(v(t,r,"User"))) T.push([3,"GENERIC-ACCOUNT"]);
+    if(up>0 && /pptp|l2tp/i.test(v(t,r,"TunnelTypes"))) T.push([2,"PPTP"]);
     if(up>0 && SSL_HOME && v(t,r,"Country") && v(t,r,"Country")!==SSL_HOME && v(t,r,"Country")!=="Reserved") T.push([2,"UNUSUAL-COUNTRY"]); },
+  vpn_endpoints:function(t,r,T){ var u=v(t,r,"User"), h=v(t,r,"Hostname");
+    /* macOS FortiClient reports user "root" (the client process account) - context, not a shared VPN account */
+    if(/^root$/i.test(u)) T.push([1,"OS-ROOT-USER"]); else if(GENERIC_RE.test(u)) T.push([3,"GENERIC-ACCOUNT"]);
+    if(v(t,r,"PublicClientIP")) T.push([2,"PUBLIC-CLIENT-IP"]);
+    if(WIN_DEFAULT_RE.test(h)) T.push([2,"WIN-DEFAULT-NAME"]); else if(DESKTOP_DEFAULT_RE.test(h)) T.push([1,"DEFAULT-NAME"]);
+    var hu=ENDP_HOSTUSERS["#"+String(h).toLowerCase()]; if(h && hu && hu.n>1) T.push([1,"SHARED-DEVICE"]); },
+  app_crashes:function(t,r,T){ var a=v(t,r,"Application"); if(a==="sslvpnd") T.push([3,"SSLVPND-CRASH"]); else if(EXPOSED_DAEMON_RE.test(a)) T.push([2,"EXPOSED-DAEMON-CRASH"]); else T.push([1,"CRASH"]); },
+  security_rating:function(t,r,T){ if(n(t,r,"LatestCritical")>0) T.push([2,"CRITICAL-CHECKS-FAILING"]); else if(n(t,r,"LatestHigh")>0) T.push([1,"HIGH-CHECKS-FAILING"]); },
+  utm_ssl:function(t,r,T){ var es=v(t,r,"EventSubtype"), cd=v(t,r,"CertDesc");
+    if(es==="certificate-blacklisted" || cd) T.push([3,"MALICIOUS-CERT"]); else if(/anomal|untrusted|invalid|revoked/i.test(es)) T.push([1,"CERT-PROBLEM"]); },
+  utm_anomaly:function(t,r,T){ if(n(t,r,"DetectedOnly")>0) T.push([2,"DETECT-ONLY"]);
+    if(/scan|sweep/i.test(v(t,r,"Attack"))) T.push([1,"SCAN"]);
+    if(v(t,r,"DstIP") && !isPublicIp(v(t,r,"DstIP"))) T.push([1,"PUBLISHED-SERVER"]); },
   vpn_ipsec:function(t,r,T){ if(v(t,r,"Tunnel")==="(no tunnel matched)" && n(t,r,"Phase1Err")>0) T.push([1,"UNKNOWN-PEER"]);
     else if(n(t,r,"Phase1Err")>=50) T.push([1,"NEGOTIATION-ERRORS"]); },
   vpn_events:function(t,r,T){ if(v(t,r,"Kind")==="ssl" && v(t,r,"Action")==="tunnel-up") T.push([1,"SSL-LOGIN"]); },
-  user_auth:function(t,r,T){ var f=n(t,r,"Failure"), s=n(t,r,"Success"); if(f>=20) T.push([2,"MANY-FAILURES"]); else if(f>=5 && s>0) T.push([1,"FAILURES"]); },
+  user_auth:function(t,r,T){ var f=n(t,r,"Failure"), s=n(t,r,"Success"); if(f>=20) T.push([2,"MANY-FAILURES"]); else if(f>=5 && s>0) T.push([1,"FAILURES"]);
+    if((s+n(t,r,"Logon"))>0 && GENERIC_RE.test(v(t,r,"User"))) T.push([2,"GENERIC-ACCOUNT"]); },
   user_auth_fail_src:function(t,r,T){ if(n(t,r,"Users")>=5) T.push([2,"PASSWORD-SPRAY"]); else if(n(t,r,"Failures")>=20) T.push([1,"MANY-FAILURES"]); },
   traffic_public_dst:function(t,r,T){ var o=n(t,r,"BytesOut");
     if(SASE_RE.test(v(t,r,"Services")+" "+v(t,r,"Apps"))){ if(o>=MB100) T.push([1,"SASE-PROXY"]); }
@@ -1819,7 +2013,11 @@ var RULES={
   utm_ips:function(t,r,T){ var s=v(t,r,"Severity"), oc=outc3(t,r); if(/critical|high/i.test(s)) T.push([3,"IPS-"+s.toUpperCase()]); else if(/medium/i.test(s)) T.push([2,"IPS-MEDIUM"]);
     if(oc.a>0) T.push([2,"NOT-BLOCKED"]); else if(oc.u>0) T.push([1,"OUTCOME-UNKNOWN"]); },
   utm_app:function(t,r,T){ var cat=v(t,r,"Category"), oc=outc3(t,r);
-    if(RISKY_APPCAT[cat]) T.push(oc.a>0?[3,cat.toUpperCase()+"-ALLOWED"]:(oc.u>0?[2,cat.toUpperCase()+"-OUTCOME-UNKNOWN"]:[2,cat.toUpperCase()]));
+    var app=v(t,r,"App"), vpnIf=/(^|, )ssl\./i.test(v(t,r,"Interfaces"));
+    if(REMOTE_EXEC_RE.test(app)) T.push([3,"REMOTE-EXEC"]);
+    else if(RISKY_APPCAT[cat]) T.push(oc.a>0?[3,cat.toUpperCase()+"-ALLOWED"]:(oc.u>0?[2,cat.toUpperCase()+"-OUTCOME-UNKNOWN"]:[2,cat.toUpperCase()]));
+    if(/^(Ping|ICMP)/i.test(app) && n(t,r,"Destinations")>=50) T.push([vpnIf?3:2,"HOST-DISCOVERY"]);
+    if(vpnIf && (REMOTE_EXEC_RE.test(app) || RISKY_APPCAT[cat])) T.push([1,"FROM-VPN"]);
     if(/critical/i.test(v(t,r,"Risk"))) T.push([1,"CRITICAL-RISK"]); },
   utm_web:function(t,r,T){ if(!MAL_CAT_RE.test(v(t,r,"Category"))) return; var oc=outc3(t,r);
     T.push(oc.a>0?[3,"BAD-CATEGORY-ALLOWED"]:(oc.u>0?[2,"BAD-CATEGORY-OUTCOME-UNKNOWN"]:[2,"BAD-CATEGORY-BLOCKED"])); },
@@ -1857,6 +2055,10 @@ function computeFlags(){
   /* SSL-VPN "home" country = where most successful logins come from - logins elsewhere get UNUSUAL-COUNTRY */
   SSL_HOME=""; var t=TABLES.vpn_ssl;
   if(t){ var cc={}, best=0; for(var i=0;i<t.rows.length;i++){ var c=v(t,t.rows[i],"Country"), up=n(t,t.rows[i],"TunnelUp"); if(c&&up){ cc["#"+c]=(cc["#"+c]||0)+up; if(cc["#"+c]>best){ best=cc["#"+c]; SSL_HOME=c; } } } }
+  /* FortiClient endpoints: how many different accounts used each device name (SHARED-DEVICE) */
+  ENDP_HOSTUSERS={}; t=TABLES.vpn_endpoints;
+  if(t){ for(i=0;i<t.rows.length;i++){ var hk="#"+String(v(t,t.rows[i],"Hostname")).toLowerCase(), uk=String(v(t,t.rows[i],"User")).toLowerCase();
+    var o=ENDP_HOSTUSERS[hk]; if(!o) o=ENDP_HOSTUSERS[hk]={n:0,u:{}}; if(!o.u["#"+uk]){ o.u["#"+uk]=1; o.n++; } } }
   delete TABLES.ioc_view;
   /* viewer-side IOC matches: every table row containing a term, gathered on the IOC tab - works the moment
      the list is applied, without the raw-line sweep (which only runs at processing time) */
@@ -1922,23 +2124,100 @@ function buildFindings(){
   for(var vk in vu) if(vu.hasOwnProperty(vk)) valid.push(vk.substring(1)+" ("+vu[vk].n+" login"+(vu[vk].n===1?"":"s")+" from "+keys(vu[vk].src).join(", ")+")");
   if(valid.length) addF(1,"Admin accounts that logged in: "+topList(valid,4),"Every successful admin session is on Admin access > Successful logins / logouts."+part(t),"adm","admin_sessions","");
   /* config: the engine keeps every risky change in the preview and counts them over the full data */
-  t=tbl("config_changes"); var cH=0, cM=0, cu={}; for(i=0;i<t.rows.length;i++){ var fs=t.flags[i].s; if(fs>=3) cH++; else if(fs>=2) cM++; cu["#"+v(t,t.rows[i],"User")]=1; }
+  t=tbl("config_changes"); var cH=0, cM=0, cu={}; for(i=0;i<t.rows.length;i++){ var fs=t.flags[i].s; if(fs>=3) cH++; else if(fs>=2) cM++; if(v(t,t.rows[i],"User")) cu["#"+v(t,t.rows[i],"User")]=1; }
   var cR=(DATA.stats&&DATA.stats.configRisky!=null)?DATA.stats.configRisky:(cH+cM);
   if(t.total) addF(cH?3:(cM?2:1),nf(t.total)+" configuration change"+(t.total===1?"":"s")+" by "+keys(cu).join(", ")+(t.total>t.rows.length?" (users from the preview)":"")+" - "+nf(cR)+" touch admin accounts, policy, interfaces, VPN, logging or came from the Internet"+(cH?(" ("+cH+" high in the preview)"):""),
     "Attacker persistence on a FortiGate is usually a new admin or API user, a firewall policy or VIP opening a path in, an SSL-VPN user / group change, or logging turned down. Review the flagged rows."+part(t),"cfg","config_changes","");
   t=tbl("system_notable"); if(t.nflag) addF(2,nf(t.nflag)+" notable system events (firmware, critical/alert level, log tampering)","","cfg","system_notable","");
+  /* account lifecycle: admins / local users added, deleted, renamed - and whether any of them had logged in from the Internet */
+  var dn={add:"added","delete":"deleted",rename:"renamed"};
+  t=tbl("config_changes"); var accL=[], mfa=[], accN={};
+  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; var tf=t.flags[i].t;
+    for(k=0;k<tf.length;k++){ var tg=tf[k][1];
+      if(tg==="MFA-DISABLED") mfa.push(v(t,r,"CfgObj")+" (by "+v(t,r,"User")+", "+v(t,r,"Time_UTC")+" UTC)");
+      if(/^ACCOUNT-(ADDED|DELETED|RENAMED)$|^SUPER-ADMIN-CREATED$/.test(tg)){ var an=String(v(t,r,"CfgObj"));
+        accL.push(String(v(t,r,"Action")).toLowerCase()+" "+String(v(t,r,"CfgPath")).replace(/^system\./,"")+" "+an+(tg==="SUPER-ADMIN-CREATED"?" [super_admin]":"")+" ("+v(t,r,"User")+", "+v(t,r,"Time_UTC")+")");
+        if(!accN["#"+an.toLowerCase()]) accN["#"+an.toLowerCase()]=dn[String(v(t,r,"Action")).toLowerCase()]||"changed"; } } }
+  /* successful admin logins per account (admin_sessions keeps every public-source login in its preview). An added account
+     only counts when it logged in from an address no long-standing admin used - new staff working from the office NAT
+     are not news; a deleted / renamed account that had Internet logins always counts */
+  var ses=tbl("admin_sessions"), okIp={}, estIp={}, hot=[], hotDel=false;
+  for(i=0;i<ses.rows.length;i++){ r=ses.rows[i]; if(v(ses,r,"Event")!=="login ok") continue; var su2=String(v(ses,r,"User")).toLowerCase(), sip=v(ses,r,"SrcIP");
+    var ob=okIp["#"+su2]; if(!ob) ob=okIp["#"+su2]={n:0,ips:{},list:[]}; ob.n++; if(!ob.ips["#"+sip]){ ob.ips["#"+sip]=1; ob.list.push(sip); }
+    if(!accN["#"+su2]) estIp["#"+sip]=1; }
+  for(var ak3 in accN){ if(!accN.hasOwnProperty(ak3) || !okIp[ak3]) continue; var oi=okIp[ak3], pubs=[], fresh=[];
+    for(k=0;k<oi.list.length;k++){ if(!isPublicIp(oi.list[k])) continue; pubs.push(oi.list[k]); if(!estIp["#"+oi.list[k]]) fresh.push(oi.list[k]); }
+    var del=accN[ak3]!=="added";
+    if(!pubs.length || (!del && !fresh.length)) continue; if(del) hotDel=true;
+    hot.push(ak3.substring(1)+" ("+accN[ak3]+"; "+nf(oi.n)+" admin login"+(oi.n===1?"":"s")+" from "+topList(del?pubs:fresh,3)+")"); }
+  if(hot.length) addF(hotDel?4:3,"Admin accounts added / deleted / renamed in these logs that had logged in from the Internet: "+topList(hot,4),"An admin account used from public addresses and later deleted is the pattern of an attacker-made admin being cleaned up (by the intruder or the responder). A newly added account logging in from an address no existing admin used needs the same question: who created it and what changed while it was in use - Admin access > Successful logins, Config changes searched for the name."+part(ses),"adm","admin_sessions","");
+  if(accL.length) addF(3,nf(accL.length)+" admin / local-user account change"+(accL.length===1?"":"s")+" (added, deleted, renamed): "+topList(accL,4),"New admins (especially super_admin) and local VPN users are the usual FortiGate persistence; a burst of deletions is often clean-up - by the attacker or the responder. Confirm each with the firewall owner."+part(t),"cfg","config_changes","");
+  if(mfa.length) addF(3,"Two-factor authentication removed from "+nf(mfa.length)+" account"+(mfa.length===1?"":"s")+": "+topList(mfa,3),"With FortiToken disabled a stolen password alone opens the VPN / admin login - a common step around an account takeover.","cfg","config_changes","two-factor");
+  /* config / log exports through the GUI */
+  t=tbl("system_notable"); var cx={}, cxl=[];
+  for(i=0;i<t.rows.length;i++){ var tf2=t.flags[i].t; for(k=0;k<tf2.length;k++) if(tf2[k][1]==="CONFIG-EXPORT"){ var ck=v(t,t.rows[i],"User")+" via "+v(t,t.rows[i],"UI_Src"); cx["#"+ck]=(cx["#"+ck]||0)+1; } }
+  for(var cxk in cx) if(cx.hasOwnProperty(cxk)) cxl.push(cxk.substring(1)+" ("+cx[cxk]+"x)");
+  if(cxl.length) addF(2,"Firewall configuration file downloaded via the GUI: "+topList(cxl,4),"The config file holds admin password hashes, VPN pre-shared keys, LDAP / RADIUS secrets and the whole network map - intruders download it right after an admin takeover. Confirm each download with the admin named; one from an address that also appears in Internet admin logins matters most."+part(t),"cfg","system_notable","downloaded");
+  /* daemon crashes and the firmware they reveal */
+  var fw=(DATA.firmware&&DATA.firmware.version)?DATA.firmware:null, cves=fw?fwCves(fw.version):[], vcv=[], acv=[];
+  for(i=0;i<cves.length;i++){ acv.push(cves[i].id); if(cves[i].vpn) vcv.push(cves[i].id); }
+  /* earlier firmware in the same logs (upgrades): a version that was vulnerable while the logs were written still matters */
+  var hist=(fw&&fw.history)||[], path=[], early=[], earlyVpn=false;
+  for(i=0;i<hist.length;i++){ path.push(hist[i].version); if(hist[i].version===fw.version) continue; var hc=fwCves(hist[i].version), hid=[];
+    for(k=0;k<hc.length;k++){ hid.push(hc[k].id); if(hc[k].vpn) earlyVpn=true; }
+    if(hid.length) early.push(hist[i].version+" (until "+hist[i].lastUtc+" UTC: "+hid.join(", ")+")"); }
+  var pathTxt=path.length>1?(" Firmware changed during the logs: "+path.join(" -> ")+"."):"";
+  t=tbl("app_crashes"); var sslc=null, othc=[], othx=0;
+  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; var ca=v(t,r,"Application"); if(ca==="sslvpnd") sslc=r; else { othc.push(ca+" ("+nf(n(t,r,"Crashes"))+")"); if(EXPOSED_DAEMON_RE.test(ca)) othx++; } }
+  if(sslc){ var nc=n(t,sslc,"Crashes"), cfv=String(v(t,sslc,"Firmware")).match(/\d+\.\d+\.\d+/g)||(fw?[fw.version]:[]), ccv={}, ccl=[];
+    /* judge the crash on the firmware it happened under (the crash dump names it), not on what runs now */
+    for(i=0;i<cfv.length;i++){ var cc=fwCves(cfv[i]); for(k=0;k<cc.length;k++) if(cc[k].vpn && !ccv[cc[k].id]){ ccv[cc[k].id]=1; ccl.push(cc[k].id); } }
+    addF((ccl.length||!cfv.length)?4:3,"SSL-VPN daemon (sslvpnd) crashed "+nf(nc)+" time"+(nc===1?"":"s")+" (signal "+v(t,sslc,"Signals")+")"+(cfv.length?(" on FortiOS "+cfv.join(" / ")+(ccl.length?(", a version vulnerable to "+ccl.join(", ")):"")):""),
+      "Crash days: "+v(t,sslc,"Days")+". Fortinet publishes 'Application crashed ... application: sslvpnd ... Signal 11 received' as the log indicator of exploitation attempts against the SSL-VPN heap overflows (CVE-2022-42475 and later). Treat the firewall as possibly compromised: follow the PSIRT advisory's file / process checks, rotate VPN and admin credentials, and line the crash times up with VPN logins and admin sessions.","cfg","app_crashes",""); }
+  if(othc.length) addF(othx?2:1,"Other daemon crashes: "+topList(othc,5),"Crashes of network-facing daemons (httpsd, fgfmd, node) can be exploitation attempts too; others are usually bugs or memory pressure (see conserve-mode events).","cfg","app_crashes","");
+  if(fw){ var fwt="FortiOS "+fw.version+" build "+fw.build+(fw.model?(" ("+fw.model+")"):"");
+    if(cves.length){ var cl=[]; for(i=0;i<cves.length;i++) cl.push(cves[i].id+" - "+cves[i].what+" (fixed in "+cves[i].fix+")");
+      addF((vcv.length && (tbl("vpn_ssl").total || sslc))?3:2,fwt+" is affected by "+cves.length+" FortiOS vulnerabilit"+(cves.length===1?"y":"ies")+" exploited in the wild: "+acv.join(", "),
+        cl.join("; ")+". Version read from a '"+fw.source+"' event at "+fw.seenUtc+" UTC - confirm the running build against Fortinet PSIRT."+pathTxt+(early.length?(" Earlier versions: "+early.join("; ")+"."):"")+(/^(5|6)\./.test(fw.version)?" FortiOS 6.4 and older are end-of-life branches - no further fixes.":""),"cfg",t.total?"app_crashes":"event_summary",""); }
+    else if(early.length) addF((earlyVpn && (tbl("vpn_ssl").total || sslc))?3:2,"The firewall ran FortiOS with in-the-wild vulnerabilities during these logs: "+topList(early,3)+" - now "+fwt,
+        "The upgrade removed the bugs, not anything planted through them: Fortinet has documented intruders keeping access across upgrades (e.g. a symlink left in the SSL-VPN language-file folder). Check the period before the upgrade for SSL-VPN / admin compromise and follow the PSIRT post-exploitation checks."+pathTxt+(/^(5|6)\./.test(fw.version)?" FortiOS 6.4 and older are end-of-life branches - no further fixes.":""),"cfg","system_notable","image");
+    else addF(0,"Firmware seen in the logs: "+fwt+" - none of the tracked in-the-wild FortiOS CVEs apply","Version read from a '"+fw.source+"' event at "+fw.seenUtc+" UTC."+pathTxt+" Tracked: "+(function(){ var a=[]; for(var z=0;z<FW_CVES.length;z++) a.push(FW_CVES[z].id); return a.join(", "); })()+".","cfg","event_summary",""); }
+  /* the firewall's own Security Rating audit */
+  t=tbl("security_rating"); var pr=null; for(i=0;i<t.rows.length;i++) if(v(t,t.rows[i],"ReportType")==="PostureReport") pr=t.rows[i];
+  if(pr) addF(n(t,pr,"LatestCritical")?1:0,"FortiOS Security Rating (the firewall's own audit): Posture score "+v(t,pr,"LatestScore")+" - "+nf(n(t,pr,"LatestCritical"))+" critical, "+nf(n(t,pr,"LatestHigh"))+" high, "+nf(n(t,pr,"LatestMedium"))+" medium checks failing (latest audit "+v(t,pr,"Latest_UTC")+" UTC)","Each failing check is a weakness FortiOS itself reports (admin access on WAN, weak crypto, missing MFA, unused policies...). The itemised list is on the firewall under Security Fabric > Security Rating.","cfg","security_rating","");
   /* VPN */
-  t=tbl("vpn_ssl"); var sUp=0, sFail=0, sUsers={}, sBrute=[], sOdd=[];
-  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; sUp+=n(t,r,"TunnelUp"); sFail+=n(t,r,"LoginFail"); if(n(t,r,"TunnelUp")) sUsers["#"+v(t,r,"User")]=1;
-    var fl=t.flags[i].t; for(k=0;k<fl.length;k++){ if(fl[k][1]==="BRUTE-FORCE"||fl[k][1]==="FAIL-THEN-SUCCESS") sBrute.push(v(t,r,"RemoteIP")+" ("+v(t,r,"User")+")"); if(fl[k][1]==="UNUSUAL-COUNTRY") sOdd.push(v(t,r,"User")+" from "+v(t,r,"Country")+" "+v(t,r,"RemoteIP")); } }
+  t=tbl("vpn_ssl"); var sUp=0, sPpp=0, sFail=0, sUsers={}, sBrute=[], sOdd=[];
+  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; sUp+=n(t,r,"TunnelUp"); sPpp+=n(t,r,"PPPAuthOK"); sFail+=n(t,r,"LoginFail"); if(n(t,r,"TunnelUp")||n(t,r,"PPPAuthOK")) sUsers["#"+v(t,r,"User")]=1;
+    var fl=t.flags[i].t; for(k=0;k<fl.length;k++){ if(fl[k][1]==="BRUTE-FORCE"||fl[k][1]==="FAIL-THEN-SUCCESS") sBrute.push(v(t,r,"RemoteIP")+(v(t,r,"User")?(" ("+v(t,r,"User")+")"):"")); if(fl[k][1]==="UNUSUAL-COUNTRY") sOdd.push(v(t,r,"User")+" from "+v(t,r,"Country")+" "+v(t,r,"RemoteIP")); } }
   if(sOdd.length) addF(3,"SSL-VPN logins from outside "+SSL_HOME+": "+topList(sOdd,4),"Most SSL-VPN sessions come from "+SSL_HOME+"; these did not.","vpn","vpn_ssl","");
-  if(sBrute.length) addF(3,"SSL-VPN password guessing: "+topList(sBrute,4),"","vpn","vpn_ssl","");
-  if(t.total) addF(1,"SSL-VPN: "+nf(sUp)+" tunnel logins by "+keys(sUsers).length+" users, "+nf(sFail)+" failed logins","","vpn","vpn_ssl","");
+  if(sBrute.length) addF(3,"VPN password guessing: "+topList(sBrute,4),"","vpn","vpn_ssl","");
+  if(t.total) addF(1,"Remote-access VPN (SSL / PPTP): "+nf(sUp)+" tunnel logins"+(sPpp?(" + "+nf(sPpp)+" PPP authentications"):"")+" by "+keys(sUsers).length+" users, "+nf(sFail)+" failed logins","","vpn","vpn_ssl","");
+  /* remote-access accounts: generic names, PPTP, one account from many places */
+  var gen={}, pptpU={}, srcU={};
+  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; var lg=n(t,r,"TunnelUp")+n(t,r,"PPPAuthOK"); if(!lg) continue; var vu2=v(t,r,"User"), vip=v(t,r,"RemoteIP");
+    if(GENERIC_RE.test(vu2)){ var g=gen["#"+vu2]; if(!g) g=gen["#"+vu2]={n:0,ips:{},ni:0}; g.n+=lg; if(!g.ips["#"+vip]){ g.ips["#"+vip]=1; g.ni++; } }
+    if(/pptp|l2tp/i.test(v(t,r,"TunnelTypes"))) pptpU["#"+vu2]=(pptpU["#"+vu2]||0)+lg;
+    var su=srcU["#"+vu2]; if(!su) su=srcU["#"+vu2]={n:0,ips:{}}; if(!su.ips["#"+vip]){ su.ips["#"+vip]=1; su.n++; } }
+  var genL=[], genPub=0; for(var gk in gen) if(gen.hasOwnProperty(gk)){ var gi=keys(gen[gk].ips); for(k=0;k<gi.length;k++) if(isPublicIp(gi[k])) genPub++;
+    genL.push(gk.substring(1)+" ("+nf(gen[gk].n)+" logins from "+gen[gk].ni+" address"+(gen[gk].ni===1?"":"es")+": "+topList(gi,3)+")"); }
+  if(genL.length) addF(genPub>=3?4:3,"Remote-access VPN logins with a shared / generic account: "+topList(genL,3),"Accounts like guest, test, admin or vpn cannot be tied to a person, often keep default or weak passwords, and are a favourite intruder foothold (guessed, or bought from an access broker). Disable the account, then follow what its sessions reached: its tunnel IPs in Application control and Traffic, and its devices in FortiClient endpoints."+part(t),"vpn","vpn_ssl","");
+  var ppl=[]; for(var pk in pptpU) if(pptpU.hasOwnProperty(pk)) ppl.push(pk.substring(1)+" ("+nf(pptpU[pk])+")");
+  if(ppl.length) addF(2,"PPTP VPN is enabled and used: "+topList(ppl,4),"PPTP's MS-CHAPv2 authentication is cryptographically broken - a captured handshake cracks back to the password - and FortiOS has deprecated it. Logins are counted from the VPN log's PPTP tunnel-ups and the system log's PPP authentications (PPPAuthOK).","vpn","vpn_ssl","pptp");
+  var many=[]; for(var uk in srcU) if(srcU.hasOwnProperty(uk) && srcU[uk].n>=5 && !gen[uk]) many.push(uk.substring(1)+" ("+srcU[uk].n+" addresses)");
+  if(many.length) addF(2,"VPN accounts used from 5+ different addresses: "+topList(many,4),"A person normally connects from a few places (home, office, phone). An account reached from many unrelated addresses is shared, or its credentials are in someone else's hands - compare with the FortiClient device names for the same account.","vpn","vpn_ssl","");
+  t=tbl("vpn_endpoints"); var ep=[], epHi=false;
+  for(i=0;i<t.rows.length;i++){ if(t.flags[i].s<2) continue; r=t.rows[i]; var why=[], tf3=t.flags[i].t;
+    for(k=0;k<tf3.length;k++){ var tn=tf3[k][1]; if(tn==="GENERIC-ACCOUNT"){ why.push("generic account"); epHi=true; } else if(tn==="PUBLIC-CLIENT-IP") why.push("public client IP "+v(t,r,"PublicClientIP")); else if(tn==="WIN-DEFAULT-NAME") why.push("default Windows Server name"); }
+    if(why.length>1) epHi=true;
+    ep.push(v(t,r,"User")+" on "+v(t,r,"Hostname")+" ("+why.join(", ")+")"); }
+  if(ep.length) addF(epHi?3:2,"FortiClient VPN connections from suspicious devices: "+topList(ep,4),"Device fingerprints FortiClient reported for each connection. WIN-XXXXXXXXXXX is the default name of a freshly installed Windows Server - typical of rented VPS used by intruders; a public client-side address means the client sat directly on the Internet (a cloud / hosting machine, not a home or office LAN); generic accounts cannot be tied to a person. Compare each account with its owner's known devices (other rows for the same user)."+part(t),"vpn","vpn_endpoints","");
   t=tbl("vpn_ipsec"); var unk=0, unkIps=0, tun={};
   for(i=0;i<t.rows.length;i++){ r=t.rows[i]; if(v(t,r,"Tunnel")==="(no tunnel matched)"){ unk+=n(t,r,"Phase1Err"); unkIps++; } else tun["#"+v(t,r,"Tunnel")]=1; }
   if(t.total) addF(unkIps?1:0,"IPsec: "+keys(tun).length+" named tunnels"+(unkIps?(", plus "+nf(unk)+" phase-1 errors from "+nf(unkIps)+" peers that match no tunnel (Internet IKE scanning)"):""),"","vpn","vpn_ipsec","");
   /* user auth */
   t=tbl("user_auth_fail_src"); var spr=[]; for(i=0;i<t.rows.length;i++){ if(t.flags[i].s>=2 && n(t,t.rows[i],"Users")>=5) spr.push(v(t,t.rows[i],"SrcIP")+" ("+n(t,t.rows[i],"Users")+" users)"); }
+  t=tbl("user_auth"); var ga=[]; for(i=0;i<t.rows.length;i++){ var tf5=t.flags[i].t; for(k=0;k<tf5.length;k++) if(tf5[k][1]==="GENERIC-ACCOUNT"){ r=t.rows[i]; ga.push(v(t,r,"User")+" ("+nf(n(t,r,"Success")+n(t,r,"Logon"))+" logons from "+v(t,r,"TopSrcIPs")+")"); } }
+  if(ga.length) addF(2,"Firewall user authentication by shared / generic accounts: "+topList(ga,3),"Firewall-authenticated sessions (often VPN clients picked up by the firewall's user tracking) under accounts that cannot be tied to a person. The source addresses are the clients' internal / tunnel IPs - follow them in Application control and Traffic.","usr","user_auth","");
   if(spr.length) addF(2,"Firewall user authentication failing for many accounts from one source: "+topList(spr,4),"Password spraying against the captive portal / LDAP auth, or a shared machine with stale credentials.","usr","user_auth_fail_src","");
   /* traffic */
   var BENIGN_UP="Check who owns the destination before calling it exfiltration: forward proxies / SASE (Zscaler, Netskope), backup and cloud-sync services are the usual benign causes - the Service column often names them.";
@@ -1952,6 +2231,9 @@ function buildFindings(){
   t=tbl("traffic_lateral"); var sw=[]; for(i=0;i<t.rows.length;i++){ if(t.flags[i].s>=3) sw.push(v(t,t.rows[i],"SrcIP")+" -> "+n(t,t.rows[i],"Targets")+" hosts on "+v(t,t.rows[i],"Port")); }
   if(sw.length) addF(3,"Internal hosts sweeping admin ports (SMB / RDP / WinRM / SSH): "+topList(sw,4),"One source reaching 20+ internal hosts on an admin port is scanning or lateral movement (or a management server - confirm).","trf","traffic_lateral","");
   t=tbl("traffic_exposed"); var ex=[]; for(i=0;i<t.rows.length;i++){ if(t.flags[i].s>=2) ex.push(v(t,t.rows[i],"DstIP")+":"+v(t,t.rows[i],"Port")+" ("+n(t,t.rows[i],"Sources")+" srcs)"); }
+  t=tbl("traffic_actions"); var fwdA=0, fwdD=0;
+  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; if(v(t,r,"Subtype")!=="forward") continue; if(/^(deny|block|blocked|drop|dropped|ip-conn)$/.test(v(t,r,"Action"))) fwdD+=n(t,r,"Sessions"); else fwdA+=n(t,r,"Sessions"); }
+  if(fwdD>=100 && !fwdA) addF(2,"Forward traffic: "+nf(fwdD)+" sessions, every one denied - no accepted forward traffic is in these logs","Either the export was filtered to denied traffic, or the policies that pass traffic do not log it (logtraffic disabled / security-events only). Outbound exfiltration, C2 and lateral movement through the firewall cannot be judged from this - export forward traffic with action accept, or check the allow policies' logging.","trf","traffic_actions","");
   if(ex.length) addF(3,"Services reachable from the Internet with accepted sessions: "+topList(ex,5),"Inbound sessions the firewall allowed from WAN (Terminations shows how they ended - a server reset still means the firewall let the session through). Admin services (RDP / SMB / SSH / WinRM) exposed this way are a common initial-access path."+part(t),"trf","traffic_exposed","");
   /* security profiles */
   /* outcome totals come from the engine's full-data stats (every record, before any preview cap) */
@@ -1964,10 +2246,29 @@ function buildFindings(){
   t=tbl("utm_ips"); var ips=stat3("ipsHigh");
   if(t.nflag) addF(3,"IPS: "+nf(t.nflag)+" high / critical or unblocked signature groups"+(ips.has&&(ips.a+ips.b+ips.u)?(" - high/critical events: "+outc(ips)):""),part(t),"utm","utm_ips","");
   t=tbl("utm_app"); var ra={}, aps=stat3("appRisky");
-  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; if(RISKY_APPCAT[v(t,r,"Category")]){ var key=v(t,r,"App"); if(!ra["#"+key]) ra["#"+key]={n:0,src:0}; ra["#"+key].n+=n(t,r,"Count"); ra["#"+key].src++; } }
+  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; if(RISKY_APPCAT[v(t,r,"Category")] && !REMOTE_EXEC_RE.test(v(t,r,"App"))){ var key=v(t,r,"App"); if(!ra["#"+key]) ra["#"+key]={n:0,src:0}; ra["#"+key].n+=n(t,r,"Count"); ra["#"+key].src++; } }
   var ral=[]; for(var ak in ra) if(ra.hasOwnProperty(ak)) ral.push(ak.substring(1)+" ("+ra[ak].src+" hosts, "+nf(ra[ak].n)+" hits)");
   if(!aps.has){ for(i=0;i<t.rows.length;i++){ if(t.flags[i].s>=3 && RISKY_APPCAT[v(t,t.rows[i],"Category")]) aps.a++; } }   // older run: allowed rows from the per-row flags
   if(ral.length) addF(aps.a?3:2,"Remote-access / proxy / P2P applications in use: "+topList(ral,5)+" - "+(aps.has?outc(aps):(aps.a?(aps.a+" host/app pairs allowed (older run - from the Actions column)"):"outcomes from the Actions column (older run)")),"Attackers favour remote-access tools (AnyDesk, TeamViewer, ScreenConnect) for hands-on access; blocked attempts still show which hosts run the client."+part(t),"utm","utm_app","");
+  /* remote execution and host discovery seen by application control (signatures, so they show even inside allowed traffic) */
+  t=tbl("utm_app"); var rx=[], rxGen=false, hd=[], hdVpn=false;
+  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; var ap2=v(t,r,"App"), us2=String(v(t,r,"Users")).replace(/ \(\d+\)/g,""), viaVpn=/(^|, )ssl\./i.test(v(t,r,"Interfaces"));
+    var who=v(t,r,"SrcIP")+(us2?(" ("+us2+")"):"");
+    if(REMOTE_EXEC_RE.test(ap2)){ rx.push(who+" "+ap2+" -> "+nf(n(t,r,"Destinations"))+" host"+(n(t,r,"Destinations")===1?"":"s")+(viaVpn?" over the VPN":"")); if(GENERIC_RE.test(us2.split(", ")[0])) rxGen=true; }
+    var tf4=t.flags[i].t; for(k=0;k<tf4.length;k++) if(tf4[k][1]==="HOST-DISCOVERY"){ hd.push(who+" pinged "+nf(n(t,r,"Destinations"))+(t.ix["Destinations"]!=null&&n(t,r,"Destinations")>=500?"+":"")+" hosts"+(viaVpn?" over the VPN":"")); if(viaVpn) hdVpn=true; } }
+  if(rx.length) addF(rxGen?4:3,"Remote execution over the network seen by application control: "+topList(rx,4),"WMI process creation (Win32_Process), service control (PsExec-style), PowerShell remoting and WinRM are how intruders run commands on other machines. Confirm the source is an admin jump host - a VPN client or ordinary workstation doing this is lateral movement."+part(t),"utm","utm_app","");
+  if(hd.length) addF(hdVpn?3:2,"Host discovery (ping sweeps): "+topList(hd,3),"One host pinging dozens or hundreds of internal addresses is network reconnaissance - typically the first thing an intruder does with a new VPN session or foothold."+part(t),"utm","utm_app","ping");
+  /* SSL inspection: server certificates on FortiGuard's blocklist */
+  t=tbl("utm_ssl"); var bc=[], bcN=0;
+  for(i=0;i<t.rows.length;i++){ if(t.flags[i].s<3) continue; r=t.rows[i]; bcN+=n(t,r,"Count");
+    bc.push((v(t,r,"CertDesc")||"blocklisted certificate")+": "+(v(t,r,"TopDestinations")||v(t,r,"SNI_Host"))+" from "+v(t,r,"TopSources")+(v(t,r,"Users")?(" (user "+v(t,r,"Users")+")"):"")+" - "+v(t,r,"Action")); }
+  if(bc.length) addF(4,"Connections to servers presenting known-malicious certificates ("+nf(bcN)+"): "+topList(bc,3),"FortiGuard's certificate blocklist matched the server certificate (CertDesc names the threat). Even when blocked, the internal source was trying to reach attacker infrastructure - treat it as infected or attacker-controlled, and sweep for the destination and certificate hash (CertHashes) elsewhere."+part(t),"utm","utm_ssl","");
+  /* DoS-policy anomalies */
+  t=tbl("utm_anomaly"); if(t.total){ var aev=0, adet=0, aat={}, aatl=[], atg=[];
+    for(i=0;i<t.rows.length;i++){ r=t.rows[i]; aev+=n(t,r,"Events"); adet+=n(t,r,"DetectedOnly"); aat["#"+v(t,r,"Attack")]=(aat["#"+v(t,r,"Attack")]||0)+n(t,r,"Events"); if(atg.length<3) atg.push(v(t,r,"DstIP")+":"+v(t,r,"DstPort")+" "+v(t,r,"Attack")+" ("+nf(n(t,r,"Events"))+")"); }
+    for(var ak2 in aat) if(aat.hasOwnProperty(ak2)) aatl.push([ak2.substring(1),aat[ak2]]);
+    aatl.sort(function(a,b){ return b[1]-a[1]; }); var aats=[]; for(i=0;i<aatl.length;i++) aats.push(aatl[i][0]+" ("+nf(aatl[i][1])+")");
+    addF(adet?2:1,"DoS-policy anomalies: "+nf(aev)+" events - "+topList(aats,4)+(adet?(" - "+nf(adet)+" only detected (monitor mode, not mitigated)"):""),"Top targets: "+atg.join(", ")+". Floods and scans against the WAN address are routine Internet noise; internal targets reached through a VIP (PUBLISHED-SERVER) and detect-only rows are what to review."+part(t),"utm","utm_anomaly",""); }
   t=tbl("utm_web"); var bad=0, badA=0, wb=stat3("webBad"); for(i=0;i<t.rows.length;i++){ if(t.flags[i].s>=2) bad++; if(t.flags[i].s>=3) badA++; }
   if(!wb.has) wb.a=badA;   // older run: no full-data stats - fall back to the per-row flags (allowed anywhere on a row = allowed)
   if(bad || wb.a+wb.b+wb.u) addF(wb.a?3:2,"Web filter: requests to malicious / phishing / C2 / proxy-avoidance categories - "+(wb.has?outc(wb):(nf(bad)+" host/site pairs"+(wb.a?(", "+wb.a+" with an allowed action (older run - from the Actions column)"):""))),(wb.a?"Allowed requests to these categories reached the site - check those hosts first (BAD-CATEGORY-ALLOWED rows). ":"")+nf(bad)+" host/site pairs are flagged in the table."+part(t),"utm","utm_web","");
@@ -1996,6 +2297,9 @@ var ACT_PANELS=[
   {id:"vpn", title:"VPN logins", unit:"n", cats:["event/vpn"], open:["vpn","vpn_events"],
    note:"SSL-VPN tunnels coming up and failed SSL-VPN logins, plus IPsec phase-1 errors (mostly Internet IKE scanning).",
    series:[["up","SSL-VPN up",["vpn.ssl.up"]],["fail","SSL-VPN failed",["vpn.ssl.fail"]],["ike","IPsec phase-1 errors",["vpn.ipsec.err"]]]},
+  {id:"ppp", title:"PPTP logins", unit:"n", cats:["event/vpn","event/system"], open:["vpn","vpn_ssl"],
+   note:"PPTP tunnels coming up (VPN log) and PPP authentications (system log). Any PPTP use is worth a look - its authentication is broken.",
+   series:[["up","PPTP tunnel up",["vpn.pptp.up"]],["ok","PPP auth OK",["vpn.ppp.ok"]],["fail","PPP auth failed",["vpn.ppp.fail"]]]},
   {id:"auth", title:"Firewall user authentication", unit:"n", cats:["event/user"], open:["usr","user_auth"],
    note:"Captive portal / LDAP / RADIUS / FSSO authentication results.",
    series:[["ok","Success",["auth.ok"]],["fail","Failure",["auth.fail"]]]},
@@ -2017,6 +2321,12 @@ var ACT_PANELS=[
   {id:"app", title:"Remote-access / proxy / P2P applications", unit:"n", cats:["utm/app-ctrl"], open:["utm","utm_app"],
    note:"Application-control hits for Remote.Access, Proxy and P2P categories.",
    series:[["allowed","Allowed",["app.risky.allowed"]],["blocked","Blocked",["app.risky.blocked"]],["unknown","Outcome unknown",["app.risky.unknown"]]]},
+  {id:"anom", title:"DoS-policy anomalies", unit:"n", cats:["utm/anomaly"], open:["utm","utm_anomaly"],
+   note:"Flood / scan / session-limit anomalies. Detected only = the DoS policy is in monitor mode and mitigated nothing.",
+   series:[["det","Detected only",["anom.detected"]],["blk","Mitigated",["anom.blocked"]],["unk","Outcome unknown",["anom.unknown"]]]},
+  {id:"crash", title:"Daemon crashes and malicious certificates", unit:"n", cats:null, open:["cfg","app_crashes"],
+   note:"Crashes of network-facing daemons (sslvpnd, httpsd, fgfmd, node) and of anything else, plus connections to servers with blocklisted certificates.",
+   series:[["exp","Network-facing daemon crash",["crash.exposed"]],["oth","Other crash",["crash.other"]],["cert","Blocklisted certificate",["ssl.badcert"]]]},
   {id:"cfg", title:"Configuration changes", unit:"n", cats:["event/system"], open:["cfg","config_changes"],
    note:"Risky = admin accounts, policy, VIPs, interfaces, VPN, user groups, logging, routing, or made from a public address.",
    series:[["risky","Risky changes",["cfg.risky"]],["other","Other changes",["cfg.other"]]]},
@@ -2152,11 +2462,11 @@ var VIEWS=[
   {id:"ov", label:"Overview"},
   {id:"act", label:"Activity over time"},
   {id:"adm", label:"Admin access", subs:[["admin_src","By source IP"],["admin_user","By username"],["admin_sessions","Successful logins / logouts"]]},
-  {id:"cfg", label:"Config & system", subs:[["config_changes","Config changes"],["system_notable","Notable system events"],["event_summary","All event types"]]},
-  {id:"vpn", label:"VPN", subs:[["vpn_ssl","SSL-VPN logins"],["vpn_ipsec","IPsec tunnels & peers"],["vpn_events","VPN events"]]},
+  {id:"cfg", label:"Config & system", subs:[["config_changes","Config changes"],["system_notable","Notable system events"],["app_crashes","Daemon crashes"],["security_rating","Security Rating"],["event_summary","All event types"]]},
+  {id:"vpn", label:"VPN", subs:[["vpn_ssl","Remote-access logins (SSL / PPTP)"],["vpn_endpoints","FortiClient endpoints"],["vpn_ipsec","IPsec tunnels & peers"],["vpn_events","VPN events"]]},
   {id:"usr", label:"User auth", subs:[["user_auth","By user"],["user_auth_fail_src","Failures by source"]]},
   {id:"trf", label:"Traffic", subs:[["traffic_public_dst","Internet destinations"],["traffic_internal_src","Internal sources"],["traffic_inbound_src","Inbound from Internet"],["traffic_exposed","Allowed inbound"],["traffic_lateral","Lateral (admin ports)"],["traffic_services","Ports & services"],["traffic_big_sessions","Largest uploads"],["traffic_actions","Actions"]]},
-  {id:"utm", label:"Security profiles", subs:[["utm_av","Antivirus"],["utm_ips","IPS"],["utm_app","Application control"],["utm_web","Web filter by site"],["utm_web_categories","Web filter categories"],["utm_ssl","SSL inspection"],["utm_other","Other (DNS, anomaly, DLP)"]]},
+  {id:"utm", label:"Security profiles", subs:[["utm_av","Antivirus"],["utm_ips","IPS"],["utm_app","Application control"],["utm_web","Web filter by site"],["utm_web_categories","Web filter categories"],["utm_ssl","SSL inspection"],["utm_anomaly","DoS / anomaly"],["utm_other","Other (DNS, DLP, email)"]]},
   {id:"ioc", label:"IOC hits", subs:[["ioc_terms","Raw-line sweep by term"],["ioc_hits","Raw-line matches"],["ioc_view","Matches in tables"]]},
   {id:"tl", label:"Timeline", subs:[["timeline","Notable events"]]},
   {id:"src", label:"Sources", subs:[["files","Files"],["coverage","Coverage by log type"],["coverage_days","Lines per day"],["devices","Devices"]]}
@@ -2166,7 +2476,11 @@ var TABLE_NOTES={
   admin_sessions:"Successful admin logins and logouts in time order. State Config-Changed on a logout = the session changed configuration.",
   config_changes:"Every configuration change the system log recorded (cfgpath / cfgobj / cfgattr = what changed, old->new). Interface = how the admin was connected.",
   system_notable:"System events worth reading: alert / critical level, firmware, HA, password, backup / restore and admin-initiated actions. Routine rotation / DHCP / update noise is left out (it stays in All event types).",
-  vpn_ssl:"SSL-VPN logins per user and remote address. UNUSUAL-COUNTRY = a successful login from a country other than the one most logins come from.",
+  vpn_ssl:"Remote-access VPN logins (SSL-VPN and PPTP) per user and remote address. TunnelTypes says which. PPTP authentications come from the system log (PPPAuthOK); PPTP tunnel-ups from the VPN log count as TunnelUp. UNUSUAL-COUNTRY = a successful login from a country other than the one most logins come from; GENERIC-ACCOUNT = guest / test / admin-style names.",
+  vpn_endpoints:"FortiClient connections per account and device (event/endpoint log): hostname, the client's own IP address(es) and FortiClient UID. A public client IP means the device sat directly on the Internet; WIN-XXXXXXXXXXX is a default Windows Server name. On macOS FortiClient reports user root.",
+  app_crashes:"Daemon crashes ('Application crashed') per application, with the signal, the days they happened and the firmware string in the crash dump. sslvpnd crashes (signal 11) are Fortinet's published indicator of SSL-VPN exploitation attempts.",
+  security_rating:"FortiOS Security Rating audits per report type: the latest score and the number of critical / high / medium / low checks failing, plus the score range over the logs.",
+  utm_anomaly:"DoS-policy anomalies (floods, scans, session limits) per attack, target and port. Repeats = the count= field summed (how often the threshold was exceeded). DetectedOnly = the DoS policy only logged it (monitor mode).",
   vpn_ipsec:"IPsec per tunnel and peer. '(no tunnel matched)' rows are IKE attempts from peers no tunnel is configured for - usually Internet scanning.",
   traffic_public_dst:"Outbound sessions to the Internet per destination (direction from the interface roles lan -> wan). Bytes use the per-interval deltas, so long sessions are not double-counted.",
   traffic_internal_src:"Per internal source: sessions, Internet upload / download, internal bytes, how many distinct destinations.",
@@ -2207,7 +2521,7 @@ var VIEW_TIPS={
   act:"Activity over time: hourly / daily charts of admin and VPN logins, user authentication, traffic volume, sessions, antivirus, IPS, web filter, risky apps, config changes and IOC hits - with coverage gaps hatched",
   adm:"Admin access: every admin login attempt to the firewall itself - by source, by username, and each successful session",
   cfg:"Config & system: every configuration change (who, from where, old -> new), notable system events, and an inventory of every event type",
-  vpn:"VPN: SSL-VPN logins per user and source country, IPsec tunnels and peers, and the VPN event stream",
+  vpn:"VPN: remote-access logins (SSL-VPN / PPTP) per user and source, FortiClient device fingerprints, IPsec tunnels and peers, and the VPN event stream",
   usr:"User auth: firewall user authentication (captive portal / LDAP / RADIUS / FSSO) and failures per source",
   trf:"Traffic: Internet destinations, internal sources, inbound from the Internet, what is exposed, lateral admin-port traffic, ports and the largest uploads",
   utm:"Security profiles: antivirus, IPS, application control, web filter, SSL inspection and other UTM - with blocked / allowed outcomes",
@@ -2238,7 +2552,16 @@ var COL_TIPS={
   "TunnelDown":"Tunnel closures","TunnelIPs":"Addresses assigned to the VPN client","Phase1Err":"IKE phase-1 negotiation errors","Phase1OK":"Successful IKE phase-1 negotiations",
   "Severity":"Severity of the IPS signature","Attack":"IPS signature name","Category":"Category FortiGuard assigned","Risk":"FortiGuard application risk rating","Count":"Events in this row",
   "Hits":"Matching raw log lines","Term":"The IOC term","RawLine":"The full raw log line","File":"Source file (path relative to the input)","Path":"Full path of the source file",
-  "Status":"What happened to the file: read, PARTIAL, FAILED or skipped","Lines":"Lines read","LogTypes":"Log type/subtype counts in the file"
+  "Status":"What happened to the file: read, PARTIAL, FAILED or skipped","Lines":"Lines read","LogTypes":"Log type/subtype counts in the file",
+  "PPPAuthOK":"Successful PPTP (PPP) authentications from the system log","TunnelTypes":"VPN kinds seen: ssl-web, ssl-tunnel, pptp...",
+  "Hostname":"Device name FortiClient reported","Connections":"FortiClient connections added","Closes":"FortiClient connections closed","ClientIPs":"Distinct client-side addresses (the device's own IP)",
+  "TopClientIPs":"Most frequent client-side addresses","PublicClientIP":"Client-side addresses that are public - the device sat directly on the Internet","FctUIDs":"FortiClient installation IDs","ConnTypes":"sslvpn / ipsec",
+  "Application":"The daemon that crashed","Crashes":"Crash events","Signals":"Signal numbers (11 = segmentation fault)","Days":"UTC days with crashes, with counts","Firmware":"Firmware string from the crash dump",
+  "CertDesc":"FortiGuard's description of a blocklisted certificate (e.g. Ransomware C&C)","CertHashes":"SHA-1 hashes of the blocklisted certificates","TopDestinations":"Most frequent destinations, with counts",
+  "Interfaces":"Source interfaces (ssl.root = SSL-VPN clients)","Events":"Log lines in this row","Repeats":"Sum of the count= field - how many times the anomaly threshold was exceeded","DetectedOnly":"Events the DoS policy only logged (action detected - monitor mode)",
+  "ReportType":"Security Rating report (Posture, Coverage, Optimization)","Audits":"Audit summaries logged","LatestScore":"Score of the most recent audit","LatestCritical":"Critical checks failing in the latest audit",
+  "LatestHigh":"High checks failing in the latest audit","LatestMedium":"Medium checks failing in the latest audit","LatestLow":"Low checks failing in the latest audit","LatestPassed":"Checks passing in the latest audit",
+  "MinScore":"Lowest score seen","MaxScore":"Highest score seen","ResultChanges":"'Security Rating result change' events","Latest_UTC":"Time of the latest audit (UTC)"
 };
 var FLAG_TIPS={
   "INTERNET-ADMIN-LOGIN":"An admin login SUCCEEDED from a public address","FAIL-THEN-SUCCESS":"Repeated failures in the 24 h before a successful login - credential guessing that worked (or a shared NAT address; check the accounts)",
@@ -2256,7 +2579,19 @@ var FLAG_TIPS={
   "MALWARE-BLOCKED":"Malware detected and blocked","OUTCOME-UNKNOWN":"An action this app does not recognise - read the Action column; never assumed blocked","NOT-BLOCKED":"An IPS signature with allowed events",
   "BAD-CATEGORY-ALLOWED":"A malicious / phishing / C2 / proxy-avoidance site that was reached","BAD-CATEGORY-BLOCKED":"A malicious-category site that was blocked","BAD-CATEGORY":"A malicious-category site",
   "READ-FAILED":"The file could not be read - its lines are missing from every table","PARTIAL-READ":"The file was only partly decoded - lines after the error are missing","NOT-FORTIGATE":"Not a FortiGate key=value log - skipped",
-  "CRITICAL-RISK":"FortiGuard rates this application critical risk","ANOMALY":"Anomaly / DoS / DLP event"
+  "CRITICAL-RISK":"FortiGuard rates this application critical risk","ANOMALY":"Anomaly / DoS / DLP event",
+  "GENERIC-ACCOUNT":"A login with a shared / built-in / test account name (guest, test, admin, vpn...) - cannot be tied to a person","PPTP":"PPTP VPN - MS-CHAPv2 authentication is cryptographically broken",
+  "PUBLIC-CLIENT-IP":"The VPN client's own address is public - the device sat directly on the Internet (cloud / hosting machine)","WIN-DEFAULT-NAME":"Default Windows Server host name (WIN-XXXXXXXXXXX) - typical of a rented VPS",
+  "DEFAULT-NAME":"Default Windows client host name (DESKTOP-XXXXXXX) - context only","SHARED-DEVICE":"The same device name was used by more than one account","OS-ROOT-USER":"FortiClient on macOS reports user root - context only",
+  "SSLVPND-CRASH":"The SSL-VPN daemon crashed - Fortinet's published indicator of SSL-VPN exploitation attempts","EXPOSED-DAEMON-CRASH":"A network-facing daemon crashed","CRASH":"A daemon crashed",
+  "CRITICAL-CHECKS-FAILING":"The latest Security Rating audit has critical checks failing","HIGH-CHECKS-FAILING":"The latest Security Rating audit has high checks failing",
+  "MALICIOUS-CERT":"The server presented a certificate on FortiGuard's blocklist (e.g. Ransomware C&C)","CERT-PROBLEM":"Certificate anomaly (untrusted / invalid / revoked)",
+  "DETECT-ONLY":"The DoS policy only logged this (monitor mode) - nothing was mitigated","SCAN":"Port scan / sweep","PUBLISHED-SERVER":"The target is an internal server reached from the Internet through a VIP",
+  "REMOTE-EXEC":"Remote execution protocol (WMI process create, service control / PsExec, PowerShell remoting, WinRM) - lateral movement unless from an admin host",
+  "HOST-DISCOVERY":"One source pinging 50+ hosts - network reconnaissance","FROM-VPN":"Seen from an SSL-VPN client (ssl.* interface)",
+  "MFA-DISABLED":"Two-factor authentication removed from an account","SUPER-ADMIN-CREATED":"A new admin with the super_admin profile",
+  "ACCOUNT-ADDED":"An admin / local user / API user was created","ACCOUNT-DELETED":"An admin / local user / API user was deleted","ACCOUNT-RENAMED":"An admin / local user was renamed",
+  "CONFIG-EXPORT":"The firewall configuration file was downloaded (holds password hashes, VPN keys, secrets)","LOG-EXPORT":"Logs were downloaded from the GUI"
 };
 function flagTip(name){ if(FLAG_TIPS[name]) return FLAG_TIPS[name];
   if(/^IOC/.test(name)) return "Contains an IOC term"+(name.indexOf(":")>0?(" ("+name.substring(name.indexOf(":")+1)+")"):"");
@@ -2820,11 +3155,11 @@ window.onload=function(){ init(); try{ window.setTimeout(checkSelfUpdate,600); }
     <ul>
       <li><b>Activity over time</b> - hourly / daily stacked bars for admin logins (success / failed / lockouts, filterable by HTTPS / SSH / console), VPN logins, user authentication, traffic volume, sessions, antivirus, IPS, malicious web categories, risky applications, config changes and IOC hits. Toggle any series in its legend; hover a bar for exact counts; click it to open the related table for that day. Hours with no lines of the log type are hatched - no data, not no activity. Clock: UTC or the firewall's own. Each chart has a table view. These are pre-counted totals: pivot and table filters do not apply.</li>
       <li><b>Admin access</b> - every admin login attempt per source and per username, plus each successful login / logout. Failures from public IPs against a WAN address mean the management interface is exposed.</li>
-      <li><b>Config &amp; system</b> - every configuration change (path, object, old&rarr;new attributes, who, from where), notable system events, and a count of every event type.</li>
-      <li><b>VPN</b> - SSL-VPN logins per user and source (with country), IPsec per tunnel and peer (phase-1 errors from unknown peers = scanning), and the VPN event stream.</li>
+      <li><b>Config &amp; system</b> - every configuration change (path, object, old&rarr;new attributes, who, from where), notable system events, daemon crashes (an sslvpnd crash is an SSL-VPN exploitation indicator; the firmware in the crash dump is checked against in-the-wild FortiOS CVEs, and so is every firmware version seen across upgrades), the Security Rating audit, and a count of every event type.</li>
+      <li><b>VPN</b> - remote-access logins (SSL-VPN and PPTP) per user and source (with country; shared / generic accounts such as guest are flagged), FortiClient endpoints (device name, client IP, FortiClient UID - default Windows Server names and public client IPs are flagged), IPsec per tunnel and peer (phase-1 errors from unknown peers = scanning), and the VPN event stream.</li>
       <li><b>User auth</b> - firewall user authentication (captive portal / LDAP / FSSO) per user, and failures per source (spraying).</li>
       <li><b>Traffic</b> - Internet destinations, internal sources, inbound from the Internet, what accepted inbound sessions (exposure), internal admin-port fan-out (lateral movement), ports &amp; services, the largest single uploads. Direction comes from the interface roles (lan / wan) so VPN overlays with odd addressing are classified correctly.</li>
-      <li><b>Security profiles</b> - antivirus detections, IPS, application control (remote-access tools flagged), web filter by site and category, SSL inspection anomalies, other UTM.</li>
+      <li><b>Security profiles</b> - antivirus detections, IPS, application control (remote-access tools, remote execution such as WMI / PsExec / PowerShell, and ping sweeps flagged), web filter by site and category, SSL inspection (servers with blocklisted certificates), DoS-policy anomalies, other UTM.</li>
       <li><b>Row detail of a raw log line</b> (IOC raw-line matches) splits the line into its FortiOS fields, evidence first - virus, file name, URL, hostname, action, message - then the rest alphabetically, so nothing has to be read out of the raw string.</li>
       <li><b>IOC hits</b> - two layers. <b>Raw-line sweep</b>: with an IOC list set before processing, every raw log line is swept (whole-token match) and each hit keeps the full line. <b>Matches in tables</b>: terms applied at any time - including after processing - immediately gather every result-table row that contains them. When you Apply terms the run was not swept for, the app offers to re-sweep the raw logs.</li>
       <li><b>Timeline</b> - admin sessions, config changes, VPN logins, AV / IPS / app-control first sightings and IOC hits on one stream. <b>Sources</b> - files read, coverage per log type, lines per day, device names.</li>

@@ -4,9 +4,10 @@ A single-file Windows GUI (HTA) for triaging **FortiGate / FortiOS logs exactly 
 
 - **Who logged in to it?** Every admin login attempt per source and username, each successful session, and whether the management interface is reachable from the Internet.
 - **What changed?** Every configuration change (path, object, old -> new attributes, who, from where), with admin-account, VIP, policy and logging changes flagged.
-- **Who came in over VPN?** SSL-VPN logins per user and source country, password guessing, and IPsec peers (including Internet IKE scanning).
+- **Who came in over VPN?** SSL-VPN and PPTP logins per user and source country, password guessing, shared / generic accounts (guest, test, admin...), the device FortiClient reported for each connection (default Windows Server names and public client addresses flagged), and IPsec peers (including Internet IKE scanning).
+- **Is the firewall itself compromised?** SSL-VPN daemon (sslvpnd) crashes - Fortinet's published exploitation indicator - and every FortiOS version the logs reveal (crash dumps, upgrades) checked against FortiOS vulnerabilities exploited in the wild; admin accounts created and later deleted after Internet logins, MFA removed, the config file downloaded.
 - **What was exposed, and what left?** Inbound sessions accepted from the Internet, internal admin-port fan-out (lateral movement), the largest uploads, and Internet destinations by bytes out.
-- **What did the security profiles catch?** Antivirus, IPS, application control (remote-access tools flagged), web filter and SSL inspection.
+- **What did the security profiles catch?** Antivirus, IPS, application control (remote-access tools, remote execution such as WMI process creation / PsExec / PowerShell, and ping sweeps flagged), web filter, SSL inspection (servers with blocklisted certificates such as Ransomware C&C) and DoS-policy anomalies.
 - **When?** The Activity over time tab charts admin and VPN logins (success / fail, by method), traffic volume, sessions, malware and other security-profile events, config changes and IOC hits per hour or day - with export coverage gaps hatched so missing data never reads as quiet.
 
 Part of the DFIR toolkit family (Artifact Finder, the EZ-tool wrappers, Hayabusa, Hawk, UAC, vSphere and Data Domain triage).
@@ -30,8 +31,8 @@ The full field manual - getting logs off the FortiGate, every tab, the flag refe
 ## Quick start
 
 1. Download `FortiGate-Log-Analyzer.hta` from the latest release (right-click > Properties > Unblock if Windows marks it).
-2. Run it, pick the folder of exported logs (every file is sniffed; non-FortiGate files are skipped) or one log file.
-3. Check **Target hostname** (filled from `devname=` when the logs carry it), then **Process -> analyze**.
+2. Run it, pick the folder of exported logs (every file is sniffed; non-FortiGate files are skipped) or one log file - a single GUI download per run works fine.
+3. Check **Target hostname** (filled from `devname=` when the logs carry it; GUI downloads usually do not, so type it), then **Process -> analyze**.
 4. Start on **Overview**: the findings list is generated from every table - click a finding to open the table behind it.
 5. Narrow with the filters: **Pivot** on an IP / CIDR / user / host across every tab (each tab shows how many rows match), **High only**, **Internet IPs only**, **Allowed / succeeded only**, **Off-hours only** (firewall local time), **Country** and **Volume**. Hover any control, tab, column or flag for what it means.
 
@@ -43,6 +44,8 @@ The full field manual - getting logs off the FortiGate, every tab, the flag refe
 - Security-profile outcomes are mapped per record (blocked / allowed / unknown), so one blocked request never hides an allowed one, and an unrecognised action is never assumed blocked.
 - "Succeeded after repeated failures" requires failures in the 24 h before the success, not just both in the totals.
 - **Coverage gaps are called out.** A GUI download stops at a row limit, so a busy log type (forward traffic) can cover hours while the others cover days. Overview shows the span of each log type; export busy types day by day.
+- FortiOS versions are matched against a built-in list of in-the-wild FortiOS vulnerabilities (Fortinet PSIRT ranges per branch); confirm the exact build against the advisory. A crash is judged on the firmware named in its own crash dump, and a version that was vulnerable earlier in the logs is still reported after an upgrade.
+- A forward-traffic log that holds only denied sessions is called out - accepted traffic (and so exfiltration) cannot be judged from it.
 - Uploads through a forward proxy / SASE (Zscaler, Netskope and similar) are tagged and not scored as exfiltration.
 - Only traffic that crosses the firewall is logged; same-subnet traffic and policies with logging off leave no trace.
 - Not read in this version: FortiAnalyzer CSV exports and CEF-format syslog.
