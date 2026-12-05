@@ -28,7 +28,7 @@
     <outDir>\<host>-FortiGate-<stamp>.json    every table, capped at 6000 rows each - what this viewer loads
     <outDir>\<stamp>_<table>.csv              every table in full (Open full CSV)
   Rules (flags, findings) live HERE, not in the engine, so they can change without reprocessing.
-  Times: FortiOS eventtime (epoch, UTC) wins; date+time+tz is the fallback. Everything shown is UTC.
+  Times: FortiOS eventtime (epoch, UTC) wins; date+time+tz is the fallback; with neither, UTC is unknown (local clock kept). Everything shown is UTC.
 -->
 <style>
   html{margin:0;height:100%;background:#0d1117}
@@ -167,6 +167,8 @@
     <span class="muted">&rarr;</span>
     <input class="txt mono" id="pTo" placeholder="to YYYY-MM-DD" style="width:140px">
     <label class="muted" style="font-size:12px;margin-left:8px" title="Unticked (default): the engine reads everything and the window only filters the tables. Ticked: the engine skips lines outside the window - faster and smaller, but every aggregate then covers only the window."><input type="checkbox" id="pWinEngine"> also limit processing to this window</label>
+    <label class="muted" style="font-size:12px;margin-left:14px" title="Byte-identical input files (the same export saved in two folders) are the same evidence: by default each is counted once and the copies are listed on Sources > Files. Tick to count every copy again (the run then warns that totals include duplicate content)."><input type="checkbox" id="pDupCount"> count identical duplicate files again</label>
+    <label class="muted" style="font-size:12px;margin-left:14px" title="Only for log lines that have NO eventtime and NO tz= field: their date/time is the firewall's local clock, so their UTC time is unknown. Give the firewall's UTC offset (e.g. +1000 or -0700) to compute UTC for them - it is recorded as an assumption on every affected row and in the run. Leave empty to keep their UTC unknown.">assume device UTC offset <input class="txt mono" id="pAssumeTz" placeholder="+HHMM" style="width:70px"></label>
     <div style="margin-top:10px">
       <button class="btn primary" id="procBtn" title="Run the engine over the input (about 15 s per GB), write the run to the output directory and load it. Needs an input and a Target hostname.">Process &rarr; analyze</button>
       <button class="btn" id="loadBtn" title="Reload a previous run: pick the &lt;host&gt;-FortiGate-&lt;stamp&gt;.json it wrote">Load existing run (.json)&hellip;</button>
@@ -286,7 +288,9 @@ param(
   [string]$IocFile = "",
   [string]$AppVersion = "0.2.1-dev",
   [string]$Stamp = "",
-  [string]$ProgressFile = ""
+  [string]$ProgressFile = "",
+  [switch]$CountDuplicates,                          # count byte-identical copies of an input again (default: once)
+  [string]$AssumeTz = ""                              # +HHMM / -HHMM: fallback offset for lines with no eventtime and no tz
 )
 $ErrorActionPreference = 'Stop'
 
@@ -305,7 +309,7 @@ public class FgAgg {
   public long[] C = new long[12];
   public Dictionary<string,long>[] T = new Dictionary<string,long>[8];
   public bool[] Over = new bool[8];
-  public string S0 = "", S1 = "", S2 = "", S3 = "", S4 = "";
+  public string S0 = "", S1 = "", S2 = "", S3 = "", S4 = "", Scope = "";
   /* failure-before-success timing: failure times (ms, counted per distinct ms) and success times, evaluated at the end */
   public Dictionary<long,int> FailMin; public List<long> OkMs;
   public void Seen(long ms){ N++; Touch(ms); }
@@ -385,9 +389,10 @@ public class FgList {
   public List<object[]> Prio = new List<object[]>(), Rest = new List<object[]>();
   StreamWriter W;
   /* every event list ends with Local_Device: the firewall's own local clock for that line (see FgEngine.DeviceLocal) */
-  public FgList(string name, string dir, string stamp, params string[] cols){ Name = name; Cols = new string[cols.Length + 1]; cols.CopyTo(Cols, 0); Cols[cols.Length] = "Local_Device"; PathCsv = Path.Combine(dir, stamp + "_" + name + ".csv"); }
+  /* ... preceded by Device: the firewall / VDOM scope the line came from (FgEngine.SetScope) */
+  public FgList(string name, string dir, string stamp, params string[] cols){ Name = name; Cols = new string[cols.Length + 2]; cols.CopyTo(Cols, 0); Cols[cols.Length] = "Device"; Cols[cols.Length + 1] = "Local_Device"; PathCsv = Path.Combine(dir, stamp + "_" + name + ".csv"); }
   public void Add(bool prio, params object[] r){
-    object[] row = new object[r.Length + 1]; r.CopyTo(row, 0); row[r.Length] = FgEngine.CurLocal;
+    object[] row = new object[r.Length + 2]; r.CopyTo(row, 0); row[r.Length] = FgEngine.CurScope; row[r.Length + 1] = FgEngine.CurLocal;
     Total++;
     if(W == null){ W = new StreamWriter(PathCsv, false, new UTF8Encoding(true)); FgEngine.CsvRow(W, Cols); }
     FgEngine.CsvRow(W, row);
@@ -467,6 +472,9 @@ public class FgMultiGz : Stream {
   int AlignedByte(){ if(bitcnt >= 8){ int v = (int)(bitbuf & 255); bitbuf >>= 8; bitcnt -= 8; return v; } bitbuf = 0; bitcnt = 0; return NextByte(); }
   uint U32(){ uint v = 0; for(int i = 0; i < 4; i++) v |= (uint)Need() << (8 * i); return v; }
   int Need(){ int b = AlignedByte(); if(b < 0) throw new EndOfStreamException("gzip header / trailer of member " + Members + " is truncated"); return b; }
+  uint hcrc;   // running CRC32 over the current member header (for FHCRC)
+  void HC(int b){ hcrc = TAB[(hcrc ^ (uint)b) & 0xFF] ^ (hcrc >> 8); }
+  int HNeed(){ int b = Need(); HC(b); return b; }
   int Decode(Huff h){
     while(bitcnt < 9){ int b = NextByte(); if(b < 0) break; bitbuf |= (uint)b << bitcnt; bitcnt += 8; }
     if(bitcnt >= 9){ int e = h.fast[bitbuf & 511]; if(e != 0){ int l = e >> 16; bitbuf >>= l; bitcnt -= l; return e & 0xFFFF; } }
@@ -489,12 +497,20 @@ public class FgMultiGz : Stream {
       if(!zeros) Warning = "bytes after gzip member " + Members + " are not another gzip member - trailing data was not read";
       return false;
     }
-    if(Need() != 8) throw new InvalidDataException("gzip member " + (Members + 1) + " uses an unknown compression method");
-    int flg = Need(); for(int i = 0; i < 6; i++) Need();
-    if((flg & 4) != 0){ int xlen = Need() | (Need() << 8); for(int i = 0; i < xlen; i++) Need(); }
-    if((flg & 8) != 0) while(Need() != 0){}
-    if((flg & 16) != 0) while(Need() != 0){}
-    if((flg & 2) != 0){ Need(); Need(); }
+    /* RFC 1952 2.3.1.2: reserved FLG bits set = error. FHCRC (when present) = low 16 bits of the CRC32 of every header
+       byte before it - verified, not skipped. A bad first header fails the file; a bad later header stops reading
+       there (PARTIAL) - that member's data is not used. */
+    hcrc = 0xFFFFFFFF; HC(0x1f); HC(0x8b);
+    int cm = HNeed(); if(cm != 8) throw new InvalidDataException("gzip member " + (Members + 1) + " uses an unknown compression method");
+    int flg = HNeed(); for(int i = 0; i < 6; i++) HNeed();
+    if((flg & 0xE0) != 0){ string m = "gzip member " + (Members + 1) + " header has reserved flag bits set (invalid header)"; if(first) throw new InvalidDataException(m); Warning = m + " - it and anything after it were not read"; return false; }
+    if((flg & 4) != 0){ int xlen = HNeed() | (HNeed() << 8); for(int i = 0; i < xlen; i++) HNeed(); }
+    if((flg & 8) != 0) while(HNeed() != 0){}
+    if((flg & 16) != 0) while(HNeed() != 0){}
+    if((flg & 2) != 0){
+      uint want = (hcrc ^ 0xFFFFFFFF) & 0xFFFF; int got = Need() | (Need() << 8);
+      if((uint)got != want){ string m = "gzip member " + (Members + 1) + " header checksum (FHCRC) does not match - damaged header"; if(first) throw new InvalidDataException(m); Warning = m + " - it and anything after it were not read"; return false; }
+    }
     Members++; crc = 0xFFFFFFFF; memberOut = 0; state = 0; lastBlock = false; copyLen = 0; storedLeft = 0;
     return true;
   }
@@ -581,7 +597,7 @@ public class FgMultiGz : Stream {
   protected override void Dispose(bool disposing){ if(disposing && src != null) src.Dispose(); base.Dispose(disposing); }
 }
 
-public class FgFile { public string Path, Rel, Status = "", Note = ""; public bool Read; }
+public class FgFile { public string Path, Rel, Status = "", Note = "", Sha256 = "", DupOf = ""; public bool Read; }
 
 public static class FgEngine {
   static Dictionary<string,string> D = new Dictionary<string,string>(64, StringComparer.Ordinal);
@@ -601,6 +617,10 @@ public static class FgEngine {
   static string[] IOCS = new string[0];
   static long FROMMS = 0, TOMS = 0;
   static long LINES = 0, PARSED = 0, SKIPPED = 0, OUTWIN = 0, ROLEFALLBACK = 0;
+  /* time policy: lines with no epoch and no valid tz have UNKNOWN UTC unless an analyst fallback offset is given */
+  static long UTCUNKNOWN = 0, UTCASSUMED = 0, ASSUMETZMS = long.MinValue; static string ASSUMETZ = ""; static bool CURASSUMED = false;
+  /* duplicate inputs: byte-identical files are read once unless -CountDuplicates; repeated paths always once */
+  static long DUPFILES = 0, DUPBYTES = 0, DUPPATHS = 0; static bool COUNTDUP = false;
   static long AVB = 0, AVA = 0, AVU = 0, WEBB = 0, WEBA_ = 0, WEBU = 0, APPB = 0, APPA_ = 0, APPU = 0, IPSHB = 0, IPSHA = 0, IPSHU = 0, CFGRISKY = 0;
   static string CURFILE = "", CURKEY = "";
   public static string CurLocal = "";
@@ -629,6 +649,7 @@ public static class FgEngine {
       if(tp.Length == 3) tt = tp[0].PadLeft(2, '0') + ":" + tp[1].PadLeft(2, '0') + ":" + tp[2].PadLeft(2, '0');
       string wall = d.Replace('/', '-') + " " + tt;
       DateTime wd; if(DateTime.TryParseExact(wall, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out wd)) CurLocalMs = (long)(wd - new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds;
+      if(CURASSUMED) return wall + " (tz assumed " + ASSUMETZ + ")";
       return wall + (tz.Length > 0 ? " " + tz : "");
     }
     if(tz.Length == 5 && ms > 0){
@@ -637,7 +658,12 @@ public static class FgEngine {
     return "";
   }
 
-  static FgAgg Get(Dictionary<string,FgAgg> m, string k){ FgAgg a; if(!m.TryGetValue(k, out a)){ a = new FgAgg(); m[k] = a; } return a; }
+  /* every aggregate except the input / coverage / device inventories and the IOC term index is per device+VDOM scope */
+  static FgAgg Get(Dictionary<string,FgAgg> m, string k){
+    bool scoped = !(m == FILES || m == COVER || m == COVERDAY || m == DEVS || m == IOCT);
+    if(scoped) k = SCOPE + "\u0001" + k;
+    FgAgg a; if(!m.TryGetValue(k, out a)){ a = new FgAgg(); if(scoped) a.Scope = SCOPELBL; m[k] = a; } return a;
+  }
   static string G(string k){ string v; if(D.TryGetValue(k, out v)){ if(v == "N/A" || v == "n/a") return ""; return v; } return ""; }
   static long L(string k){ string v; long n; if(D.TryGetValue(k, out v) && long.TryParse(v, NumberStyles.Integer, CultureInfo.InvariantCulture, out n)) return n; return 0; }
   static bool Has(string k){ return D.ContainsKey(k); }
@@ -732,11 +758,40 @@ public static class FgEngine {
     DateTime dt;
     if(!DateTime.TryParseExact(d + " " + t, new string[]{ "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd H:mm:ss", "yyyy/MM/dd HH:mm:ss" }, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out dt)) return 0;
     long ms = (long)(dt - new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalMilliseconds;
-    string tz = G("tz");   // "+0530" / "-0700": the wall clock is local, subtract the offset
-    if(tz.Length == 5 && (tz[0] == '+' || tz[0] == '-')){
-      int hh, mm; if(int.TryParse(tz.Substring(1,2), out hh) && int.TryParse(tz.Substring(3,2), out mm)){ long off = (hh * 60 + mm) * 60000L; ms += (tz[0] == '+') ? -off : off; }
+    /* date + time is the firewall's LOCAL wall clock. Without a valid tz= offset there is no basis for a UTC time: unless
+       the analyst supplied a fallback offset (-AssumeTz, recorded as an assumption on the row and in the run), the UTC
+       time is UNKNOWN (0) - the row keeps its local clock in Local_Device, and is left out of UTC ordering, coverage
+       spans, UTC activity counters and timing correlations (it is still counted, and the case window keeps it). */
+    long off;
+    if(TzOffsetMs(G("tz"), out off)) return ms - off;
+    if(ASSUMETZMS != long.MinValue){ UTCASSUMED++; CURASSUMED = true; return ms - ASSUMETZMS; }
+    UTCUNKNOWN++;
+    return 0;
+  }
+  /* "+0530" / "-0700" -> offset in ms (local = UTC + offset); false for anything malformed or out of range */
+  public static bool TzOffsetMs(string tz, out long off){
+    off = 0;
+    if(tz == null || tz.Length != 5 || (tz[0] != '+' && tz[0] != '-')) return false;
+    int hh, mm; if(!int.TryParse(tz.Substring(1, 2), NumberStyles.None, CultureInfo.InvariantCulture, out hh) || !int.TryParse(tz.Substring(3, 2), NumberStyles.None, CultureInfo.InvariantCulture, out mm)) return false;
+    if(hh > 14 || mm > 59) return false;
+    off = (hh * 60 + mm) * 60000L * (tz[0] == '-' ? -1 : 1); return true;
+  }
+  /* device / VDOM scope of the current line: every correlating aggregate is keyed by it, so events from two firewalls
+     (or two VDOMs) never merge - e.g. failures on FG-A can never make a success on FG-B a "fail-then-success". The
+     durable identity is the serial (devid), else devname. Lines with neither belong to ONE explicit "(unidentified)"
+     scope (a GUI download carries no device fields; the run discloses when such lines sit beside named devices). */
+  static string SCOPE = "", SCOPELBL = "", LDN = null, LDID = null, LVD = null;
+  public static string CurScope = "";
+  static Dictionary<string,long> SCOPES = new Dictionary<string,long>(StringComparer.Ordinal);
+  static void SetScope(){
+    string dn = G("devname"), did = G("devid"), vd = G("vd");
+    if(dn != LDN || did != LDID || vd != LVD){
+      LDN = dn; LDID = did; LVD = vd;
+      string key = did.Length > 0 ? did : (dn.Length > 0 ? dn : "(unidentified)");
+      SCOPE = key + "/" + vd;
+      SCOPELBL = (dn.Length > 0 ? dn + (did.Length > 0 ? " (" + did + ")" : "") : (did.Length > 0 ? did : "(unidentified)")) + (vd.Length > 0 ? " / " + vd : "");
     }
-    return ms;
+    CurScope = SCOPELBL; long c; SCOPES.TryGetValue(SCOPELBL, out c); SCOPES[SCOPELBL] = c + 1;
   }
 
   /* ---------------- dispatch ---------------- */
@@ -746,6 +801,7 @@ public static class FgEngine {
   static string Clip(string s, int n){ if(s == null) return ""; return s.Length > n ? s.Substring(0, n) + "..." : s; }
 
   static void OnLine(string raw, long ms){
+    SetScope();
     string type = G("type"), sub = G("subtype"), logid = G("logid");
     string cat = (type.Length > 0 ? type : "?") + "/" + (sub.Length > 0 ? sub : "?");
     FgAgg cv = Get(COVER, cat); cv.Seen(ms); cv.Add(0, CURFILE); Hit("cov|" + cat, ms, 1);
@@ -799,10 +855,12 @@ public static class FgEngine {
       FgAgg h = Get(FWHIST, ver); h.Seen(ms); h.S0 = ver; h.S1 = m.Groups[3].Value; if(m.Groups[1].Value.Length > 0) h.S2 = m.Groups[1].Value.Trim(); h.Add(0, G("logdesc"));
       if(m.Groups[1].Value.Length > 0) FWMODEL = m.Groups[1].Value.Trim();
     }
-    if(ms < FWMS) return;
     Match last = mc[mc.Count - 1];
+    object[] cur; if(!FWCUR.TryGetValue(SCOPELBL, out cur) || ms >= (long)cur[0]) FWCUR[SCOPELBL] = new object[]{ ms, last.Groups[2].Value, last.Groups[3].Value, G("logdesc"), FWMODEL };
+    if(ms < FWMS) return;
     FWMS = ms; FWVER = last.Groups[2].Value; FWBUILD = last.Groups[3].Value; FWSRC = G("logdesc");
   }
+  static Dictionary<string,object[]> FWCUR = new Dictionary<string,object[]>(StringComparer.Ordinal);   // per device scope: newest version seen
   /* daemon crashes: "Pid: 03100, application: sslvpnd, Firmware: ..., Signal 11 received, Backtrace: ..." - an sslvpnd
      segfault is Fortinet's published exploitation indicator for the SSL-VPN heap overflows (CVE-2022-42475 and kin) */
   static readonly Regex CRASHRE = new Regex("application: ?([A-Za-z0-9_.-]+)", RegexOptions.Compiled);
@@ -1035,7 +1093,7 @@ public static class FgEngine {
   static string ProtoName(string p){ if(p == "6") return "tcp"; if(p == "17") return "udp"; if(p == "1") return "icmp"; if(p == "58") return "icmp6"; return p.Length > 0 ? "p" + p : "?"; }
   static void Big(long ms, string src, string dst, string pp, string service, string app, long s, long r, long dur, string act, string pol, string user, string ctry){
     if(BIG.Count >= 500 && s <= BIGMIN) return;
-    BIG.Add(new object[]{ Ts(ms), src, dst, pp, service, app, s, r, dur, act, pol, user, ctry });
+    BIG.Add(new object[]{ Ts(ms), src, dst, pp, service, app, s, r, dur, act, pol, user, ctry, CurScope });
     if(BIG.Count >= 2000){
       BIG.Sort(delegate(object[] a, object[] b){ return ((long)b[6]).CompareTo((long)a[6]); });
       BIG.RemoveRange(500, BIG.Count - 500); BIGMIN = (long)BIG[499][6];
@@ -1131,12 +1189,18 @@ public static class FgEngine {
   /* ---------------- file discovery: every candidate gets a status, nothing disappears silently ---------------- */
   public static List<FgFile> Enumerate(string input){
     List<FgFile> outp = new List<FgFile>();
+    /* the same file reached twice (selected twice, or a file plus the folder holding it) is ONE input - canonical path */
+    Dictionary<string,bool> paths = new Dictionary<string,bool>(StringComparer.OrdinalIgnoreCase);
     foreach(string part in input.Split('|')){
       string p = part.Trim(); if(p.Length == 0) continue;
-      if(File.Exists(p)){ FgFile f = new FgFile(); f.Path = Path.GetFullPath(p); f.Rel = Path.GetFileName(p); f.Read = true; outp.Add(f); continue; }
+      if(File.Exists(p)){ string fpp = Path.GetFullPath(p);
+        if(paths.ContainsKey(fpp)){ DUPPATHS++; Log("NOTE same file given more than once - read once: " + fpp); continue; }
+        paths[fpp] = true; FgFile f = new FgFile(); f.Path = fpp; f.Rel = Path.GetFileName(p); f.Read = true; outp.Add(f); continue; }
       if(Directory.Exists(p)){
         string root = Path.GetFullPath(p).TrimEnd('\\');
         foreach(string fp in Directory.GetFiles(root, "*", SearchOption.AllDirectories)){
+          if(paths.ContainsKey(fp)){ DUPPATHS++; Log("NOTE same file given more than once - read once: " + fp); continue; }
+          paths[fp] = true;
           string fn = Path.GetFileName(fp).ToLowerInvariant();
           if(fn.EndsWith(".json") || fn.EndsWith(".csv") || fn.EndsWith(".hta") || fn.EndsWith(".html") || fn.EndsWith(".zip") || fn.EndsWith(".exe") || fn.EndsWith(".dll") || fn.EndsWith(".ps1")) continue;
           if(fp.IndexOf("\\_Processed\\", StringComparison.OrdinalIgnoreCase) >= 0) continue;
@@ -1157,6 +1221,35 @@ public static class FgEngine {
     outp.Sort(delegate(FgFile a, FgFile b){ return string.Compare(a.Rel, b.Rel, StringComparison.OrdinalIgnoreCase); });
     return outp;
   }
+  /* byte-identical inputs (the same export saved in two folders) are the same evidence, not two observations. Files of
+     equal size are SHA-256 hashed; within an identical set the first in Sources order is the representative. Default:
+     duplicates are listed with their relationship and NOT counted; -CountDuplicates counts every copy (and the run
+     says totals include duplicate content). Only whole-file identity is judged - repeated or overlapping LINES across
+     different exports are legitimate observations and are never removed. */
+  static void MarkDuplicates(List<FgFile> cands){
+    Dictionary<long,List<FgFile>> bySize = new Dictionary<long,List<FgFile>>();
+    foreach(FgFile f in cands){ if(!f.Read) continue; long len; try{ len = new FileInfo(f.Path).Length; }catch{ continue; }
+      List<FgFile> l; if(!bySize.TryGetValue(len, out l)){ l = new List<FgFile>(); bySize[len] = l; } l.Add(f); }
+    foreach(KeyValuePair<long,List<FgFile>> kv in bySize){
+      if(kv.Value.Count < 2 || kv.Key == 0) continue;
+      Dictionary<string,FgFile> byHash = new Dictionary<string,FgFile>(StringComparer.Ordinal);
+      foreach(FgFile f in kv.Value){
+        string h; try{ h = Sha256(f.Path); }catch{ continue; }
+        f.Sha256 = h;
+        FgFile rep; if(!byHash.TryGetValue(h, out rep)){ byHash[h] = f; continue; }
+        rep.Sha256 = h; f.DupOf = rep.Rel; DUPFILES++; DUPBYTES += kv.Key;
+        if(COUNTDUP){ f.Status = "read - identical to " + rep.Rel + " (counted again: -CountDuplicates)"; }
+        else { f.Read = false; f.Status = "duplicate - identical to " + rep.Rel + " (not counted)"; }
+        Log("NOTE " + f.Rel + " is byte-identical to " + rep.Rel + (COUNTDUP ? " - counted again (-CountDuplicates)" : " - not counted"));
+      }
+    }
+  }
+  static string Sha256(string path){
+    using(System.Security.Cryptography.SHA256 s = System.Security.Cryptography.SHA256.Create())
+    using(FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 20)){
+      byte[] h = s.ComputeHash(fs); StringBuilder b = new StringBuilder(64); foreach(byte x in h) b.Append(x.ToString("X2")); return b.ToString();
+    }
+  }
   static TextReader Open(string f, out FgMultiGz gz){
     gz = null;
     Stream st;
@@ -1176,8 +1269,11 @@ public static class FgEngine {
     } catch(Exception ex){ err = ex.GetType().Name + ": " + ex.Message; return -1; }
   }
 
-  public static string Run(string input, string outDir, string host, string stamp, string from, string to, string iocFile, string progress, string appVersion){
+  public static string Run(string input, string outDir, string host, string stamp, string from, string to, string iocFile, string progress, string appVersion, bool countDup, string assumeTz){
     DateTime t0 = DateTime.UtcNow;
+    COUNTDUP = countDup; DUPFILES = 0; DUPBYTES = 0; DUPPATHS = 0; UTCUNKNOWN = 0; UTCASSUMED = 0; ASSUMETZ = ""; ASSUMETZMS = long.MinValue;
+    SCOPES.Clear(); LDN = null; LDID = null; LVD = null; SCOPE = ""; SCOPELBL = ""; CurScope = "";
+    { long ao; if(assumeTz != null && assumeTz.Length > 0){ if(TzOffsetMs(assumeTz, out ao)){ ASSUMETZ = assumeTz; ASSUMETZMS = ao; } else throw new Exception("-AssumeTz must be +HHMM or -HHMM (got " + assumeTz + ")"); } }
     FILES = new Dictionary<string,FgAgg>(StringComparer.OrdinalIgnoreCase); COVER = new Dictionary<string,FgAgg>(); COVERDAY = new Dictionary<string,FgAgg>();
     ADMSRC = new Dictionary<string,FgAgg>(); ADMUSR = new Dictionary<string,FgAgg>(StringComparer.OrdinalIgnoreCase); EVSUM = new Dictionary<string,FgAgg>();
     VPNSSL = new Dictionary<string,FgAgg>(); VPNIPS = new Dictionary<string,FgAgg>(); UAUTH = new Dictionary<string,FgAgg>(); UAUTHSRC = new Dictionary<string,FgAgg>();
@@ -1186,7 +1282,7 @@ public static class FgEngine {
     WEBA = new Dictionary<string,FgAgg>(); WEBC = new Dictionary<string,FgAgg>(); SSLA = new Dictionary<string,FgAgg>(); UTMO = new Dictionary<string,FgAgg>();
     IOCT = new Dictionary<string,FgAgg>(); DEVS = new Dictionary<string,FgAgg>(); TRFACT = new Dictionary<string,FgAgg>();
     CRASH = new Dictionary<string,FgAgg>(); ENDP = new Dictionary<string,FgAgg>(StringComparer.OrdinalIgnoreCase); ANOM = new Dictionary<string,FgAgg>(); SECR = new Dictionary<string,FgAgg>(); FWHIST = new Dictionary<string,FgAgg>();
-    FWMODEL = ""; FWVER = ""; FWBUILD = ""; FWSRC = ""; FWMS = 0; SSLBAD = 0; ANOMTL.Clear();
+    FWMODEL = ""; FWVER = ""; FWBUILD = ""; FWSRC = ""; FWMS = 0; FWCUR.Clear(); SSLBAD = 0; ANOMTL.Clear();
     BIG = new List<object[]>(); SER.Clear();
     if(!Directory.Exists(outDir)) Directory.CreateDirectory(outDir);
     TL = new FgList("timeline", outDir, stamp, "Time_UTC", "Category", "Severity", "Summary", "Src", "User", "Detail");
@@ -1208,9 +1304,10 @@ public static class FgEngine {
     Log("FortiGate engine " + appVersion + " - host " + host + " - IOC terms " + IOCS.Length + (FROMMS > 0 || TOMS > 0 ? (" - window " + from + " .. " + to) : ""));
 
     List<FgFile> cands = Enumerate(input);
+    MarkDuplicates(cands);
     List<FgFile> files = cands.FindAll(delegate(FgFile f){ return f.Read; });
     int nFailed = 0, nPartial = 0, nSkipped = 0, nReadFail = 0;
-    foreach(FgFile f in cands){ if(!f.Read){ if(f.Status.StartsWith("FAILED")) nFailed++; else nSkipped++; } }
+    foreach(FgFile f in cands){ if(!f.Read){ if(f.Status.StartsWith("FAILED")) nFailed++; else if(f.DupOf.Length == 0) nSkipped++; } }
     if(files.Count == 0){ foreach(FgList l in lists) l.Close(); throw new Exception("No readable FortiGate key=value log files found under: " + input + (nFailed > 0 ? (" (" + nFailed + " candidate file(s) could not be read)") : "")); }
     long totalBytes = 0; foreach(FgFile f in files){ try{ totalBytes += new FileInfo(f.Path).Length; }catch{} }
     Log("Files: " + files.Count + " (" + (totalBytes / 1048576) + " MB)" + (nFailed > 0 ? (" - " + nFailed + " UNREADABLE") : "") + (nSkipped > 0 ? (" - " + nSkipped + " not FortiGate") : ""));
@@ -1227,7 +1324,7 @@ public static class FgEngine {
             LINES++; fl++;
             if(line.Length < 10){ SKIPPED++; fa.C[2]++; continue; }
             if(Parse(line) < 3 || !Has("logid")){ SKIPPED++; fa.C[2]++; continue; }
-            long ms = TimeMs();
+            CURASSUMED = false; long ms = TimeMs();
             if((FROMMS > 0 && ms > 0 && ms < FROMMS) || (TOMS > 0 && ms > TOMS)){ OUTWIN++; fa.C[3]++; continue; }
             PARSED++;
             CurLocal = DeviceLocal(ms);
@@ -1239,7 +1336,7 @@ public static class FgEngine {
           }
         }
         if(gz != null && gz.Warning.Length > 0){ f.Status = "PARTIAL"; f.Note = gz.Warning; nPartial++; Log("WARN " + CURFILE + ": " + gz.Warning); }
-        else f.Status = "read" + (gz != null && gz.Members > 1 ? (" (" + gz.Members + " gzip members)") : "");
+        else f.Status = (f.DupOf.Length > 0 ? f.Status : "read") + (gz != null && gz.Members > 1 ? (" (" + gz.Members + " gzip members)") : "");
       } catch(Exception ex){
         f.Status = "FAILED after " + fl + " lines"; f.Note = ex.GetType().Name + ": " + ex.Message; nFailed++; nReadFail++; Log("WARN " + CURFILE + ": " + f.Note);
       }
@@ -1272,13 +1369,19 @@ public static class FgEngine {
     sb.Append(",\"webBad\":{\"blocked\":").Append(WEBB).Append(",\"allowed\":").Append(WEBA_).Append(",\"unknown\":").Append(WEBU).Append("}");
     sb.Append(",\"appRisky\":{\"blocked\":").Append(APPB).Append(",\"allowed\":").Append(APPA_).Append(",\"unknown\":").Append(APPU).Append("}");
     sb.Append(",\"ipsHigh\":{\"blocked\":").Append(IPSHB).Append(",\"allowed\":").Append(IPSHA).Append(",\"unknown\":").Append(IPSHU).Append("}");
-    sb.Append(",\"configRisky\":").Append(CFGRISKY).Append(",\"roleFallbackSessions\":").Append(ROLEFALLBACK).Append(",\"sslBadCert\":").Append(SSLBAD).Append("}");
+    sb.Append(",\"configRisky\":").Append(CFGRISKY).Append(",\"roleFallbackSessions\":").Append(ROLEFALLBACK).Append(",\"sslBadCert\":").Append(SSLBAD)
+      .Append(",\"dupFiles\":").Append(DUPFILES).Append(",\"dupBytes\":").Append(DUPBYTES).Append(",\"dupPaths\":").Append(DUPPATHS).Append(",\"countDuplicates\":").Append(COUNTDUP ? "true" : "false")
+      .Append(",\"utcUnknown\":").Append(UTCUNKNOWN).Append(",\"utcAssumed\":").Append(UTCASSUMED).Append(",\"assumeTz\":").Append(J(ASSUMETZ)).Append("}");
+    sb.Append(",\"scopes\":["); { bool fsc = true; foreach(KeyValuePair<string,long> kv in SCOPES){ if(!fsc) sb.Append(","); fsc = false; sb.Append("{\"device\":").Append(J(kv.Key)).Append(",\"lines\":").Append(kv.Value).Append("}"); } } sb.Append("]");
     sb.Append(",\"firmware\":{\"model\":").Append(J(FWMODEL)).Append(",\"version\":").Append(J(FWVER)).Append(",\"build\":").Append(J(FWBUILD)).Append(",\"seenUtc\":").Append(J(Ts(FWMS))).Append(",\"source\":").Append(J(FWSRC));
     { List<FgAgg> hs = new List<FgAgg>(FWHIST.Values); hs.Sort(delegate(FgAgg x, FgAgg y){ int c = x.First.CompareTo(y.First); return c != 0 ? c : x.Last.CompareTo(y.Last); });
       sb.Append(",\"history\":["); for(int i = 0; i < hs.Count; i++){ if(i > 0) sb.Append(",");
-        sb.Append("{\"version\":").Append(J(hs[i].S0)).Append(",\"build\":").Append(J(hs[i].S1)).Append(",\"model\":").Append(J(hs[i].S2)).Append(",\"lines\":").Append(hs[i].N)
+        sb.Append("{\"device\":").Append(J(hs[i].Scope)).Append(",\"version\":").Append(J(hs[i].S0)).Append(",\"build\":").Append(J(hs[i].S1)).Append(",\"model\":").Append(J(hs[i].S2)).Append(",\"lines\":").Append(hs[i].N)
           .Append(",\"firstUtc\":").Append(J(Ts(hs[i].First))).Append(",\"lastUtc\":").Append(J(Ts(hs[i].Last))).Append(",\"sources\":").Append(J(hs[i].List(0))).Append("}"); }
       sb.Append("]"); }
+    sb.Append(",\"devices\":["); { bool fd = true; foreach(KeyValuePair<string,object[]> kv in FWCUR){ if(!fd) sb.Append(","); fd = false; object[] c = kv.Value;
+        sb.Append("{\"device\":").Append(J(kv.Key)).Append(",\"version\":").Append(J((string)c[1])).Append(",\"build\":").Append(J((string)c[2])).Append(",\"seenUtc\":").Append(J(Ts((long)c[0]))).Append(",\"source\":").Append(J((string)c[3])).Append(",\"model\":").Append(J((string)c[4])).Append("}"); } }
+    sb.Append("]");
     sb.Append("}");
     sb.Append(",\"timeseries\":{\"bucketMs\":3600000,\"series\":{");
     { bool fs1 = true; List<string> names = new List<string>(SER.Keys); names.Sort(StringComparer.Ordinal);
@@ -1333,12 +1436,12 @@ public static class FgEngine {
     List<FgTable> T = new List<FgTable>();
     FgTable t;
 
-    t = new FgTable("files", 0, "File", "Status", "Bytes", "Lines", "Skipped", "OutsideWindow", "First_UTC", "Last_UTC", "LogTypes", "Note", "Path");
+    t = new FgTable("files", 0, "File", "Status", "Bytes", "Lines", "Skipped", "OutsideWindow", "First_UTC", "Last_UTC", "LogTypes", "Note", "Path", "DuplicateOf", "SHA256");
     foreach(FgFile f in cands){
       FgAgg a; FILES.TryGetValue(f.Path, out a);
       long bytes = 0; try{ bytes = new FileInfo(f.Path).Length; }catch{}
-      if(a != null) t.Add(f.Rel, f.Status, bytes, a.N, a.C[2], a.C[3], Ts(a.First), Ts(a.Last), a.Top(0, 8), f.Note, f.Path);
-      else t.Add(f.Rel, f.Status, bytes, 0L, 0L, 0L, "", "", "", f.Note, f.Path);
+      if(a != null) t.Add(f.Rel, f.Status, bytes, a.N, a.C[2], a.C[3], Ts(a.First), Ts(a.Last), a.Top(0, 8), f.Note, f.Path, f.DupOf, f.Sha256);
+      else t.Add(f.Rel, f.Status, bytes, 0L, 0L, 0L, "", "", "", f.Note, f.Path, f.DupOf, f.Sha256);
     }
     t.Desc = false; t.Sort(); T.Add(t);
 
@@ -1354,107 +1457,107 @@ public static class FgEngine {
     foreach(FgAgg a in DEVS.Values) t.Add(a.S0, a.S1, a.N, a.List(0), a.List(1), Ts(a.First), Ts(a.Last));
     t.SortCol = 2; t.Sort(); T.Add(t);
 
-    t = new FgTable("admin_src", 2, "SrcIP", "Public", "Failed", "Succeeded", "FailsIn24hBeforeOk", "Lockouts", "Logouts", "SSHNegFail", "Users", "TopUsers", "Methods", "TargetIPs", "Reasons", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in ADMSRC.Values) t.Add(a.S0, IsPublic(a.S0) ? "yes" : "no", a.C[0], a.C[1], a.FailsBeforeOk(), a.C[2], a.C[3], a.C[4], a.Distinct(0), a.Top(0, 6), a.List(1), a.List(2), a.Top(3, 4), Ts(a.First), Ts(a.Last));
+    t = new FgTable("admin_src", 2, "SrcIP", "Public", "Failed", "Succeeded", "FailsIn24hBeforeOk", "Lockouts", "Logouts", "SSHNegFail", "Users", "TopUsers", "Methods", "TargetIPs", "Reasons", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in ADMSRC.Values) t.Add(a.S0, IsPublic(a.S0) ? "yes" : "no", a.C[0], a.C[1], a.FailsBeforeOk(), a.C[2], a.C[3], a.C[4], a.Distinct(0), a.Top(0, 6), a.List(1), a.List(2), a.Top(3, 4), Ts(a.First), Ts(a.Last), a.Scope);
     t.SortCol2 = 3; t.Sort(); { int ok = t.Ix("Succeeded"); t.Prio = delegate(object[] r){ return Lg(r, ok) > 0; }; } T.Add(t);
 
-    t = new FgTable("admin_user", 1, "User", "Failed", "Succeeded", "FailsIn24hBeforeOk", "Logouts", "SrcIPs", "TopSrcIPs", "Methods", "Profiles", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in ADMUSR.Values) t.Add(a.S0, a.C[0], a.C[1], a.FailsBeforeOk(), a.C[3], a.Distinct(0), a.Top(0, 6), a.List(1), a.List(2), Ts(a.First), Ts(a.Last));
+    t = new FgTable("admin_user", 1, "User", "Failed", "Succeeded", "FailsIn24hBeforeOk", "Logouts", "SrcIPs", "TopSrcIPs", "Methods", "Profiles", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in ADMUSR.Values) t.Add(a.S0, a.C[0], a.C[1], a.FailsBeforeOk(), a.C[3], a.Distinct(0), a.Top(0, 6), a.List(1), a.List(2), Ts(a.First), Ts(a.Last), a.Scope);
     t.SortCol2 = 2; t.Sort(); { int ok = t.Ix("Succeeded"); t.Prio = delegate(object[] r){ return Lg(r, ok) > 0; }; } T.Add(t);
 
-    t = new FgTable("event_summary", 3, "Subtype", "LogID", "LogDesc", "Count", "Level", "First_UTC", "Last_UTC", "SampleMessage");
-    foreach(FgAgg a in EVSUM.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.S3, Ts(a.First), Ts(a.Last), a.S4);
+    t = new FgTable("event_summary", 3, "Subtype", "LogID", "LogDesc", "Count", "Level", "First_UTC", "Last_UTC", "SampleMessage", "Device");
+    foreach(FgAgg a in EVSUM.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.S3, Ts(a.First), Ts(a.Last), a.S4, a.Scope);
     t.Sort(); T.Add(t);
 
-    t = new FgTable("vpn_ssl", 3, "User", "RemoteIP", "Country", "TunnelUp", "LoginFail", "FailsIn24hBeforeUp", "TunnelDown", "BytesSent", "BytesRcvd", "Other", "TunnelIPs", "Reasons", "TunnelTypes", "Groups", "PPPAuthOK", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in VPNSSL.Values) t.Add(a.S0, a.S1, a.S2, a.C[0], a.C[1], a.FailsBeforeOk(), a.C[2], a.C[3], a.C[4], a.C[5], a.List(0), a.Top(1, 4), a.List(2), a.List(3), a.C[6], Ts(a.First), Ts(a.Last));
+    t = new FgTable("vpn_ssl", 3, "User", "RemoteIP", "Country", "TunnelUp", "LoginFail", "FailsIn24hBeforeUp", "TunnelDown", "BytesSent", "BytesRcvd", "Other", "TunnelIPs", "Reasons", "TunnelTypes", "Groups", "PPPAuthOK", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in VPNSSL.Values) t.Add(a.S0, a.S1, a.S2, a.C[0], a.C[1], a.FailsBeforeOk(), a.C[2], a.C[3], a.C[4], a.C[5], a.List(0), a.Top(1, 4), a.List(2), a.List(3), a.C[6], Ts(a.First), Ts(a.Last), a.Scope);
     t.SortCol2 = 4; t.Sort(); { int up = t.Ix("TunnelUp"), pp = t.Ix("PPPAuthOK"); t.Prio = delegate(object[] r){ return Lg(r, up) > 0 || Lg(r, pp) > 0; }; } T.Add(t);
 
-    t = new FgTable("vpn_endpoints", 2, "User", "Hostname", "Connections", "Closes", "ClientIPs", "TopClientIPs", "PublicClientIP", "FctUIDs", "ConnTypes", "First_UTC", "Last_UTC");
+    t = new FgTable("vpn_endpoints", 2, "User", "Hostname", "Connections", "Closes", "ClientIPs", "TopClientIPs", "PublicClientIP", "FctUIDs", "ConnTypes", "First_UTC", "Last_UTC", "Device");
     foreach(FgAgg a in ENDP.Values){
       string pub = ""; if(a.T[0] != null) foreach(string ip in a.T[0].Keys) if(IsPublic(ip)){ pub = pub.Length > 0 ? pub + ", " + ip : ip; }
-      t.Add(a.S0, a.S1, a.C[0], a.C[1], a.Distinct(0), a.Top(0, 4), pub, a.List(1), a.List(2), Ts(a.First), Ts(a.Last));
+      t.Add(a.S0, a.S1, a.C[0], a.C[1], a.Distinct(0), a.Top(0, 4), pub, a.List(1), a.List(2), Ts(a.First), Ts(a.Last), a.Scope);
     }
     t.Sort(); T.Add(t);
 
-    t = new FgTable("app_crashes", 1, "Application", "Crashes", "Signals", "Days", "Firmware", "SampleMessage", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in CRASH.Values) t.Add(a.S0, a.N, a.Top(0, 4), a.Top(1, 10), a.List(2), a.S3, Ts(a.First), Ts(a.Last));
+    t = new FgTable("app_crashes", 1, "Application", "Crashes", "Signals", "Days", "Firmware", "SampleMessage", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in CRASH.Values) t.Add(a.S0, a.N, a.Top(0, 4), a.Top(1, 10), a.List(2), a.S3, Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); T.Add(t);
 
-    t = new FgTable("security_rating", 1, "ReportType", "Audits", "LatestScore", "LatestCritical", "LatestHigh", "LatestMedium", "LatestLow", "LatestPassed", "MinScore", "MaxScore", "ResultChanges", "Latest_UTC", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in SECR.Values) t.Add(a.S0, a.N, a.S1, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.C[5], a.C[6], a.C[7], Ts(a.C[8]), Ts(a.First), Ts(a.Last));
+    t = new FgTable("security_rating", 1, "ReportType", "Audits", "LatestScore", "LatestCritical", "LatestHigh", "LatestMedium", "LatestLow", "LatestPassed", "MinScore", "MaxScore", "ResultChanges", "Latest_UTC", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in SECR.Values) t.Add(a.S0, a.N, a.S1, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.C[5], a.C[6], a.C[7], Ts(a.C[8]), Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); T.Add(t);
 
-    t = new FgTable("vpn_ipsec", 4, "Tunnel", "RemoteIP", "Country", "LocalIP", "Phase1Err", "Phase1OK", "SAInstalled", "TunnelUp", "TunnelDown", "MaxStatSent", "MaxStatRcvd", "OtherErr", "Reasons", "XauthUsers", "Lines", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in VPNIPS.Values) t.Add(a.S0, a.S1, a.S2, a.S3, a.C[1], a.C[0], a.C[2], a.C[3], a.C[4], a.C[5], a.C[6], a.C[7], a.Top(0, 4), a.List(1), a.N, Ts(a.First), Ts(a.Last));
+    t = new FgTable("vpn_ipsec", 4, "Tunnel", "RemoteIP", "Country", "LocalIP", "Phase1Err", "Phase1OK", "SAInstalled", "TunnelUp", "TunnelDown", "MaxStatSent", "MaxStatRcvd", "OtherErr", "Reasons", "XauthUsers", "Lines", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in VPNIPS.Values) t.Add(a.S0, a.S1, a.S2, a.S3, a.C[1], a.C[0], a.C[2], a.C[3], a.C[4], a.C[5], a.C[6], a.C[7], a.Top(0, 4), a.List(1), a.N, Ts(a.First), Ts(a.Last), a.Scope);
     t.SortCol2 = 14; t.Sort(); { int tn = t.Ix("Tunnel"); t.Prio = delegate(object[] r){ return St(r, tn) != "(no tunnel matched)"; }; } T.Add(t);
 
-    t = new FgTable("user_auth", 2, "User", "Success", "Failure", "TimedOut", "Logon", "Logout", "Other", "SrcIPs", "TopSrcIPs", "AuthServer", "Groups", "FailReasons", "AuthProto", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in UAUTH.Values) t.Add(a.S0, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.C[5], a.Distinct(0), a.Top(0, 5), a.List(1), a.List(2), a.Top(3, 3), a.Top(4, 3), Ts(a.First), Ts(a.Last));
+    t = new FgTable("user_auth", 2, "User", "Success", "Failure", "TimedOut", "Logon", "Logout", "Other", "SrcIPs", "TopSrcIPs", "AuthServer", "Groups", "FailReasons", "AuthProto", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in UAUTH.Values) t.Add(a.S0, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.C[5], a.Distinct(0), a.Top(0, 5), a.List(1), a.List(2), a.Top(3, 3), a.Top(4, 3), Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); T.Add(t);
 
-    t = new FgTable("user_auth_fail_src", 1, "SrcIP", "Failures", "Users", "TopUsers", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in UAUTHSRC.Values) t.Add(a.S0, a.C[0], a.Distinct(0), a.Top(0, 6), Ts(a.First), Ts(a.Last));
+    t = new FgTable("user_auth_fail_src", 1, "SrcIP", "Failures", "Users", "TopUsers", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in UAUTHSRC.Values) t.Add(a.S0, a.C[0], a.Distinct(0), a.Top(0, 6), Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); T.Add(t);
 
-    t = new FgTable("traffic_actions", 2, "Subtype", "Action", "Sessions", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in TRFACT.Values) t.Add(a.S0, a.S1, a.N, Ts(a.First), Ts(a.Last));
+    t = new FgTable("traffic_actions", 2, "Subtype", "Action", "Sessions", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in TRFACT.Values) t.Add(a.S0, a.S1, a.N, Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); T.Add(t);
 
-    t = new FgTable("traffic_public_dst", 6, "DstIP", "Country", "Sessions", "Accepted", "Denied", "Failed", "BytesOut", "BytesIn", "Sources", "TopSources", "Ports", "Services", "Apps", "Users", "Policies", "Hostnames", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in TDST.Values) t.Add(a.S0, a.S1, a.N, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.Distinct(0), a.Top(0, 4), a.Top(1, 6), a.Top(2, 4), a.Top(3, 4), a.Top(4, 4), a.Top(5, 3), a.Top(6, 3), Ts(a.First), Ts(a.Last));
+    t = new FgTable("traffic_public_dst", 6, "DstIP", "Country", "Sessions", "Accepted", "Denied", "Failed", "BytesOut", "BytesIn", "Sources", "TopSources", "Ports", "Services", "Apps", "Users", "Policies", "Hostnames", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in TDST.Values) t.Add(a.S0, a.S1, a.N, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.Distinct(0), a.Top(0, 4), a.Top(1, 6), a.Top(2, 4), a.Top(3, 4), a.Top(4, 4), a.Top(5, 3), a.Top(6, 3), Ts(a.First), Ts(a.Last), a.Scope);
     t.SortCol2 = 2; t.Sort(); T.Add(t);   // sorted by bytes out - the significant rows lead anyway
 
-    t = new FgTable("traffic_internal_src", 6, "SrcIP", "Sessions", "Accepted", "Denied", "Failed", "BytesOutInternet", "BytesInInternet", "BytesInternal", "PublicDsts", "InternalDsts", "TopPorts", "Users", "Names", "MACs", "Device", "Interface", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in TSRC.Values) t.Add(a.S0, a.N, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.C[5] + a.C[6], a.Distinct(0), a.Distinct(1), a.Top(2, 6), a.Top(3, 4), a.List(4), a.List(5), a.Top(6, 2), a.List(7), Ts(a.First), Ts(a.Last));
+    t = new FgTable("traffic_internal_src", 6, "SrcIP", "Sessions", "Accepted", "Denied", "Failed", "BytesOutInternet", "BytesInInternet", "BytesInternal", "PublicDsts", "InternalDsts", "TopPorts", "Users", "Names", "MACs", "Device", "Interface", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in TSRC.Values) t.Add(a.S0, a.N, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.C[5] + a.C[6], a.Distinct(0), a.Distinct(1), a.Top(2, 6), a.Top(3, 4), a.List(4), a.List(5), a.Top(6, 2), a.List(7), Ts(a.First), Ts(a.Last), a.Scope);
     t.SortCol = 5; t.SortCol2 = 1; t.Sort(); T.Add(t);
 
-    t = new FgTable("traffic_inbound_src", 2, "SrcIP", "Country", "Sessions", "Accepted", "Denied", "Failed", "BytesIn", "BytesOut", "Ports", "Targets", "Policies", "Subtypes", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in TIN.Values) t.Add(a.S0, a.S1, a.N, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.Top(0, 6), a.Top(1, 4), a.Top(2, 3), a.List(3), Ts(a.First), Ts(a.Last));
+    t = new FgTable("traffic_inbound_src", 2, "SrcIP", "Country", "Sessions", "Accepted", "Denied", "Failed", "BytesIn", "BytesOut", "Ports", "Targets", "Policies", "Subtypes", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in TIN.Values) t.Add(a.S0, a.S1, a.N, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.Top(0, 6), a.Top(1, 4), a.Top(2, 3), a.List(3), Ts(a.First), Ts(a.Last), a.Scope);
     t.SortCol2 = 3; t.Sort(); { int acc = t.Ix("Accepted"); t.Prio = delegate(object[] r){ return Lg(r, acc) > 0; }; } T.Add(t);
 
-    t = new FgTable("traffic_exposed", 3, "DstIP", "Port", "Service", "Sessions", "Sources", "TopSources", "Countries", "BytesFromInternet", "BytesToInternet", "Terminations", "Policies", "Subtype", "NATtoIP", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in TEXP.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.Distinct(0), a.Top(0, 5), a.Top(2, 5), a.C[3], a.C[4], a.Top(3, 4), a.Top(1, 3), a.S3, a.S4, Ts(a.First), Ts(a.Last));
+    t = new FgTable("traffic_exposed", 3, "DstIP", "Port", "Service", "Sessions", "Sources", "TopSources", "Countries", "BytesFromInternet", "BytesToInternet", "Terminations", "Policies", "Subtype", "NATtoIP", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in TEXP.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.Distinct(0), a.Top(0, 5), a.Top(2, 5), a.C[3], a.C[4], a.Top(3, 4), a.Top(1, 3), a.S3, a.S4, Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); T.Add(t);
 
-    t = new FgTable("traffic_lateral", 1, "SrcIP", "Sessions", "Port", "Service", "Accepted", "Denied", "Failed", "Targets", "TopTargets", "Bytes", "Users", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in TLAT.Values) t.Add(a.S0, a.N, a.S1, a.S2, a.C[0], a.C[1], a.C[2], a.Distinct(0), a.Top(0, 6), a.C[3] + a.C[4], a.Top(1, 3), Ts(a.First), Ts(a.Last));
+    t = new FgTable("traffic_lateral", 1, "SrcIP", "Sessions", "Port", "Service", "Accepted", "Denied", "Failed", "Targets", "TopTargets", "Bytes", "Users", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in TLAT.Values) t.Add(a.S0, a.N, a.S1, a.S2, a.C[0], a.C[1], a.C[2], a.Distinct(0), a.Top(0, 6), a.C[3] + a.C[4], a.Top(1, 3), Ts(a.First), Ts(a.Last), a.Scope);
     t.SortCol = 7; t.SortCol2 = 1; t.Sort(); T.Add(t);
 
-    t = new FgTable("traffic_services", 2, "Port", "Service", "Sessions", "Accepted", "Denied", "Failed", "BytesOut", "BytesIn", "Sources", "Destinations", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in TSVC.Values) t.Add(a.S0, a.S1, a.N, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.Distinct(0), a.Distinct(1), Ts(a.First), Ts(a.Last));
+    t = new FgTable("traffic_services", 2, "Port", "Service", "Sessions", "Accepted", "Denied", "Failed", "BytesOut", "BytesIn", "Sources", "Destinations", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in TSVC.Values) t.Add(a.S0, a.S1, a.N, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.Distinct(0), a.Distinct(1), Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); T.Add(t);
 
     BIG.Sort(delegate(object[] a, object[] b){ return ((long)b[6]).CompareTo((long)a[6]); }); if(BIG.Count > 500) BIG.RemoveRange(500, BIG.Count - 500);
-    t = new FgTable("traffic_big_sessions", 6, "Time_UTC", "SrcIP", "DstIP", "Port", "Service", "App", "SentBytes", "RcvdBytes", "DurationSec", "Action", "Policy", "User", "Country");
+    t = new FgTable("traffic_big_sessions", 6, "Time_UTC", "SrcIP", "DstIP", "Port", "Service", "App", "SentBytes", "RcvdBytes", "DurationSec", "Action", "Policy", "User", "Country", "Device");
     foreach(object[] r in BIG) t.Rows.Add(r); T.Add(t);
 
-    t = new FgTable("utm_ips", 5, "Attack", "Severity", "SrcIP", "DstIP", "DstPort", "Count", "Blocked", "Allowed", "UnknownOutcome", "Actions", "AttackID", "Direction", "SrcCountry", "Users", "Ref", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in IPSA.Values) t.Add(a.S0, a.S4, a.S1, a.S2, a.S3, a.N, a.C[1], a.C[2], a.C[0], a.List(0), a.List(1), a.List(2), a.List(3), a.List(5), a.List(4), Ts(a.First), Ts(a.Last));
+    t = new FgTable("utm_ips", 5, "Attack", "Severity", "SrcIP", "DstIP", "DstPort", "Count", "Blocked", "Allowed", "UnknownOutcome", "Actions", "AttackID", "Direction", "SrcCountry", "Users", "Ref", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in IPSA.Values) t.Add(a.S0, a.S4, a.S1, a.S2, a.S3, a.N, a.C[1], a.C[2], a.C[0], a.List(0), a.List(1), a.List(2), a.List(3), a.List(5), a.List(4), Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); { int al = t.Ix("Allowed"), un = t.Ix("UnknownOutcome"), sv = t.Ix("Severity"); t.Prio = delegate(object[] r){ return Lg(r, al) + Lg(r, un) > 0 || St(r, sv) == "critical" || St(r, sv) == "high"; }; } T.Add(t);
 
-    t = new FgTable("utm_app", 4, "App", "Category", "Risk", "SrcIP", "Count", "Blocked", "Allowed", "UnknownOutcome", "Actions", "Destinations", "TopDestinations", "Users", "Ports", "Countries", "Interfaces", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in APPA.Values) t.Add(a.S0, a.S2, a.S3, a.S1, a.N, a.C[1], a.C[2], a.C[0], a.List(0), a.Distinct(1), a.Top(1, 3), a.Top(2, 3), a.Top(3, 4), a.Top(4, 4), a.List(5), Ts(a.First), Ts(a.Last));
+    t = new FgTable("utm_app", 4, "App", "Category", "Risk", "SrcIP", "Count", "Blocked", "Allowed", "UnknownOutcome", "Actions", "Destinations", "TopDestinations", "Users", "Ports", "Countries", "Interfaces", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in APPA.Values) t.Add(a.S0, a.S2, a.S3, a.S1, a.N, a.C[1], a.C[2], a.C[0], a.List(0), a.Distinct(1), a.Top(1, 3), a.Top(2, 3), a.Top(3, 4), a.Top(4, 4), a.List(5), Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); { int ca = t.Ix("Category"), ap = t.Ix("App"), ds = t.Ix("Destinations"); t.Prio = delegate(object[] r){ return RiskyApp(St(r, ca)) || REMEXEC.IsMatch(St(r, ap)) || (St(r, ap) == "Ping" && Lg(r, ds) >= 50); }; } T.Add(t);
 
-    t = new FgTable("utm_web", 3, "Hostname", "Category", "SrcIP", "Count", "Blocked", "Allowed", "UnknownOutcome", "Actions", "Users", "Countries", "Profiles", "SampleURL", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in WEBA.Values) t.Add(a.S0, a.S2, a.S1, a.N, a.C[1], a.C[2], a.C[0], a.List(0), a.Top(1, 3), a.List(2), a.List(3), a.S3, Ts(a.First), Ts(a.Last));
+    t = new FgTable("utm_web", 3, "Hostname", "Category", "SrcIP", "Count", "Blocked", "Allowed", "UnknownOutcome", "Actions", "Users", "Countries", "Profiles", "SampleURL", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in WEBA.Values) t.Add(a.S0, a.S2, a.S1, a.N, a.C[1], a.C[2], a.C[0], a.List(0), a.Top(1, 3), a.List(2), a.List(3), a.S3, Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); { int ca = t.Ix("Category"); t.Prio = delegate(object[] r){ return MALCAT.IsMatch(St(r, ca)); }; } T.Add(t);
 
-    t = new FgTable("utm_web_categories", 2, "Category", "Action", "Count", "Hostnames", "Sources", "TopHostnames", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in WEBC.Values) t.Add(a.S0, a.S1, a.N, a.Distinct(0), a.Distinct(1), a.Top(0, 6), Ts(a.First), Ts(a.Last));
+    t = new FgTable("utm_web_categories", 2, "Category", "Action", "Count", "Hostnames", "Sources", "TopHostnames", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in WEBC.Values) t.Add(a.S0, a.S1, a.N, a.Distinct(0), a.Distinct(1), a.Top(0, 6), Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); T.Add(t);
 
-    t = new FgTable("utm_ssl", 3, "EventSubtype", "SNI_Host", "Action", "Count", "Sources", "TopSources", "Destinations", "Countries", "SampleMessage", "CertDesc", "CertHashes", "TopDestinations", "Users", "Ports", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in SSLA.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.Distinct(0), a.Top(0, 3), a.Distinct(1), a.Top(2, 3), a.S3, a.S4, a.List(3), a.Top(1, 4), a.Top(4, 4), a.List(5), Ts(a.First), Ts(a.Last));
+    t = new FgTable("utm_ssl", 3, "EventSubtype", "SNI_Host", "Action", "Count", "Sources", "TopSources", "Destinations", "Countries", "SampleMessage", "CertDesc", "CertHashes", "TopDestinations", "Users", "Ports", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in SSLA.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.Distinct(0), a.Top(0, 3), a.Distinct(1), a.Top(2, 3), a.S3, a.S4, a.List(3), a.Top(1, 4), a.Top(4, 4), a.List(5), Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); { int es = t.Ix("EventSubtype"), cd = t.Ix("CertDesc"); t.Prio = delegate(object[] r){ return St(r, es) == "certificate-blacklisted" || St(r, cd).Length > 0; }; } T.Add(t);
 
-    t = new FgTable("utm_anomaly", 4, "Attack", "DstIP", "DstPort", "Service", "Events", "Repeats", "Blocked", "DetectedOnly", "UnknownOutcome", "Sources", "TopSources", "Countries", "Actions", "Policies", "Interfaces", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in ANOM.Values) t.Add(a.S0, a.S1, a.S2, a.S3, a.N, a.C[3], a.C[1], a.C[2], a.C[0], a.Distinct(0), a.Top(0, 4), a.Top(1, 4), a.List(2), a.List(3), a.List(4), Ts(a.First), Ts(a.Last));
+    t = new FgTable("utm_anomaly", 4, "Attack", "DstIP", "DstPort", "Service", "Events", "Repeats", "Blocked", "DetectedOnly", "UnknownOutcome", "Sources", "TopSources", "Countries", "Actions", "Policies", "Interfaces", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in ANOM.Values) t.Add(a.S0, a.S1, a.S2, a.S3, a.N, a.C[3], a.C[1], a.C[2], a.C[0], a.Distinct(0), a.Top(0, 4), a.Top(1, 4), a.List(2), a.List(3), a.List(4), Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); { int dt = t.Ix("DetectedOnly"); t.Prio = delegate(object[] r){ return Lg(r, dt) > 0; }; } T.Add(t);
 
-    t = new FgTable("utm_other", 5, "Type", "EventType", "What", "Action", "Category_Severity", "Count", "Sources", "TopSources", "Destinations", "Users", "First_UTC", "Last_UTC");
-    foreach(FgAgg a in UTMO.Values) t.Add(a.S0, a.S1, a.S2, a.S3, a.S4, a.N, a.Distinct(0), a.Top(0, 4), a.Top(1, 4), a.Top(2, 3), Ts(a.First), Ts(a.Last));
+    t = new FgTable("utm_other", 5, "Type", "EventType", "What", "Action", "Category_Severity", "Count", "Sources", "TopSources", "Destinations", "Users", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in UTMO.Values) t.Add(a.S0, a.S1, a.S2, a.S3, a.S4, a.N, a.Distinct(0), a.Top(0, 4), a.Top(1, 4), a.Top(2, 3), Ts(a.First), Ts(a.Last), a.Scope);
     t.Sort(); T.Add(t);
 
     t = new FgTable("ioc_terms", 1, "Term", "Hits", "Categories", "SrcIPs", "DstIPs", "First_UTC", "Last_UTC");
@@ -1503,7 +1606,7 @@ try {
 }
 if (-not $Stamp) { $Stamp = (Get-Date).ToString('yyyyMMdd_HHmmss') }
 try {
-  $json = [FgEngine]::Run($InputPath, $OutDir, $TargetHost, $Stamp, $From, $To, $IocFile, $ProgressFile, $AppVersion)
+  $json = [FgEngine]::Run($InputPath, $OutDir, $TargetHost, $Stamp, $From, $To, $IocFile, $ProgressFile, $AppVersion, [bool]$CountDuplicates, $AssumeTz)
 } catch {
   $m = $_.Exception.Message; if ($_.Exception.InnerException) { $m = $_.Exception.InnerException.Message }
   Write-Output "ENGINE_FAIL $m"
@@ -1529,7 +1632,7 @@ function bootLog(msg){
 window.onerror=function(msg,url,line){ bootLog("ONERROR line "+line+": "+msg); return false; };
 bootLog("script top-level reached");
 
-var APP_VERSION = "0.4.0";
+var APP_VERSION = "0.4.1";
 var APP_NAME = "FortiGate-Log-Analyzer";
 var MAXROWS = 6000;
 var DATA = null;                 // the loaded engine JSON
@@ -1778,10 +1881,11 @@ function resweep(){
   if(!c || !c.input){ setStatus("This run does not record its input folder - set the input and process it instead","err"); return; }
   var parts=String(c.input).split("|"), fso=new ActiveXObject("Scripting.FileSystemObject");
   for(var i=0;i<parts.length;i++){ var q=trimStr(parts[i]); if(q && !fso.FileExists(q) && !fso.FolderExists(q)){ setStatus("The loaded run's input is no longer at "+q+" - set the input and process it instead","err"); return; } }
-  if(!confirm("Re-sweep the LOADED run:\n\nInput:  "+c.input+"\nHost:   "+c.host+"\nOutput: "+c.outDir+(c.winFrom||c.winTo?("\nWindow: "+(c.winFrom||"..")+" - "+(c.winTo||"..")):"")+"\n\nwith IOC terms: "+IOCS.join(", "))) return;
+  if(!confirm("Re-sweep the LOADED run:\n\nInput:  "+c.input+"\nHost:   "+c.host+"\nOutput: "+c.outDir+(c.countDup?"\nDuplicates: counted again":"")+(c.assumeTz?("\nAssumed UTC offset: "+c.assumeTz):"")+(c.winFrom||c.winTo?("\nWindow: "+(c.winFrom||"..")+" - "+(c.winTo||"..")):"")+"\n\nwith IOC terms: "+IOCS.join(", "))) return;
   $("inPath").value=c.input; $("hostName").value=c.host; HOST_TOUCHED=true; HOST_LOCK=true;
   $("outDir").value=c.outDir; OUT_TOUCHED=true;
   $("pFrom").value=c.winFrom||""; $("pTo").value=c.winTo||""; $("pWinEngine").checked=!!(c.winFrom||c.winTo);
+  $("pDupCount").checked=!!c.countDup; $("pAssumeTz").value=c.assumeTz||"";
   hostHint(LOGHOST.name, LOGHOST.src);
   VIEW="ioc"; SUB="ioc_terms"; processRun();
 }
@@ -1836,8 +1940,10 @@ function processRun(){
   var stamp=nowStamp(), tmp=fso.GetSpecialFolder(2)+"", prog=tmp+"\\fgt_prog_"+uid()+".txt", iocFile="";
   if(IOCS.length){ iocFile=tmp+"\\fgt_ioc_"+uid()+".txt"; try{ writeUtf8(iocFile, IOCS.join("\r\n")); }catch(e2){ iocFile=""; } }
   var pf=trimStr($("pFrom").value), pt=trimStr($("pTo").value), useWin=$("pWinEngine").checked;
+  var az=trimStr($("pAssumeTz").value), dupc=$("pDupCount").checked;
+  if(az && !/^[+-](0\d|1[0-4])[0-5]\d$/.test(az)){ setStatus("Assume device UTC offset must look like +1000 or -0700 (or be empty)","err"); return; }
   var cmd='powershell -NoProfile -ExecutionPolicy Bypass -File '+psq(ps1)+' -InputPath '+psq(inp)+' -OutDir '+psq(out)+' -TargetHost "'+host+'" -Stamp '+stamp+
-    ' -AppVersion '+APP_VERSION+' -ProgressFile '+psq(prog)+(iocFile?(' -IocFile '+psq(iocFile)):"")+
+    ' -AppVersion '+APP_VERSION+' -ProgressFile '+psq(prog)+(iocFile?(' -IocFile '+psq(iocFile)):"")+(dupc?' -CountDuplicates':"")+(az?(' -AssumeTz "'+az+'"'):"")+
     (useWin && /^\d{4}-\d{2}-\d{2}$/.test(pf)?(' -From '+pf):"")+(useWin && /^\d{4}-\d{2}-\d{2}$/.test(pt)?(' -To '+pt):"")+' > "__LOG__" 2>&1';
   appendLog("Engine: "+ps1); appendLog("Input: "+inp); appendLog("Output: "+out);
   BUSY=true; $("procBtn").disabled=true; procStart(); setStatus("Processing - the engine reads every line once (about 15 s per GB)\u2026","muted");
@@ -1868,7 +1974,7 @@ function loadJson(path){
   /* runs written before the v0.2.0 rename (app "FortiGate-Log-Triage") still load */
   if(!obj || (obj.app!==APP_NAME && obj.app!=="FortiGate-Log-Triage") || !obj.tables){ setStatus("That JSON is not a FortiGate Log Analyzer run","err"); return false; }
   DATA=obj; JSONPATH=path; if(!LASTOUTDIR) LASTOUTDIR=parentDir(path);
-  RUNCTX={input:String(obj.input||""), host:String(obj.host||""), outDir:String(obj.outDir||parentDir(path)), winFrom:String(obj.winFrom||""), winTo:String(obj.winTo||"")};
+  RUNCTX={input:String(obj.input||""), host:String(obj.host||""), outDir:String(obj.outDir||parentDir(path)), winFrom:String(obj.winFrom||""), winTo:String(obj.winTo||""), countDup:!!(obj.stats&&obj.stats.countDuplicates), assumeTz:String((obj.stats&&obj.stats.assumeTz)||"")};
   TABLES={};
   for(var name in obj.tables){ if(!obj.tables.hasOwnProperty(name)) continue; var t=obj.tables[name], ix={};
     for(var c=0;c<t.cols.length;c++) ix[t.cols[c]]=c;
@@ -1923,6 +2029,13 @@ function fwCves(ver){ var out=[]; if(!/^\d+\.\d+\.\d+$/.test(ver||"")) return ou
     if(verCmp(ver,g[1])>=0 && (!g[2] || verCmp(ver,g[2])<0)) out.push({id:c.id, what:c.what, vpn:c.vpn, fix:g[2]||("none in "+br+" - upgrade the branch")}); } }
   return out; }
 var ENDP_HOSTUSERS={};
+/* firewall / VDOM scope (engine column Device). Correlations between rows only ever join within one scope; when a run
+   holds more than one scope, lists name it. Runs from before v0.4.1 have no Device column: one scope. */
+var MULTISCOPE=false;
+function scopeOf(t,r){ return String(v(t,r,"Device")||""); }
+function sk(t,r,name){ return scopeOf(t,r)+"\u0001"+String(name||"").toLowerCase(); }
+/* compact label for finding text: devname / vdom without the serial (the Device column keeps the full scope) */
+function devTag(t,r){ var d=scopeOf(t,r); return (MULTISCOPE && d)?(" ["+d.replace(/ \([^)]*\)/,"")+"]"):""; }
 /* forward proxy / SASE egress: upload volume there is the whole org's web traffic, not one host's exfiltration */
 var SASE_RE=/zscaler|netskope|umbrella|forcepoint|prisma[ ._-]?access|cato[ ._-]?networks|iboss|menlo|skyhigh|cloudflare[ ._-]?(warp|gateway|one)/i;
 var FINDINGS=[];
@@ -1947,7 +2060,8 @@ var RULES={
     if(s>0 && fb>=10) T.push([3,"FAIL-THEN-SUCCESS"]); else if(s>0) T.push([1,"VALID-ADMIN"]);
     if(f>=100) T.push([2,"TARGETED"]); },
   files:function(t,r,T){ var st=v(t,r,"Status");
-    if(/^FAILED/.test(st)) T.push([3,"READ-FAILED"]); else if(/^PARTIAL/.test(st)) T.push([3,"PARTIAL-READ"]); else if(/^skipped/.test(st)) T.push([1,"NOT-FORTIGATE"]); },
+    if(/^FAILED/.test(st)) T.push([3,"READ-FAILED"]); else if(/^PARTIAL/.test(st)) T.push([3,"PARTIAL-READ"]); else if(/^skipped/.test(st)) T.push([1,"NOT-FORTIGATE"]);
+    if(/^duplicate/.test(st)) T.push([1,"DUPLICATE"]); else if(v(t,r,"DuplicateOf")) T.push([2,"DUPLICATE-COUNTED"]); },
   admin_sessions:function(t,r,T){ var src=v(t,r,"SrcIP");
     if(v(t,r,"Event")==="login ok" && isPublicIp(src)) T.push([3,"INTERNET-ADMIN-LOGIN"]);
     if(v(t,r,"State")==="Config-Changed") T.push([1,"CONFIG-CHANGED"]);
@@ -1978,7 +2092,7 @@ var RULES={
     if(/^root$/i.test(u)) T.push([1,"OS-ROOT-USER"]); else if(GENERIC_RE.test(u)) T.push([3,"GENERIC-ACCOUNT"]);
     if(v(t,r,"PublicClientIP")) T.push([2,"PUBLIC-CLIENT-IP"]);
     if(WIN_DEFAULT_RE.test(h)) T.push([2,"WIN-DEFAULT-NAME"]); else if(DESKTOP_DEFAULT_RE.test(h)) T.push([1,"DEFAULT-NAME"]);
-    var hu=ENDP_HOSTUSERS["#"+String(h).toLowerCase()]; if(h && hu && hu.n>1) T.push([1,"SHARED-DEVICE"]); },
+    var hu=ENDP_HOSTUSERS[sk(t,r,h)]; if(h && hu && hu.n>1) T.push([1,"SHARED-DEVICE"]); },
   app_crashes:function(t,r,T){ var a=v(t,r,"Application"); if(a==="sslvpnd") T.push([3,"SSLVPND-CRASH"]); else if(EXPOSED_DAEMON_RE.test(a)) T.push([2,"EXPOSED-DAEMON-CRASH"]); else T.push([1,"CRASH"]); },
   security_rating:function(t,r,T){ if(n(t,r,"LatestCritical")>0) T.push([2,"CRITICAL-CHECKS-FAILING"]); else if(n(t,r,"LatestHigh")>0) T.push([1,"HIGH-CHECKS-FAILING"]); },
   utm_ssl:function(t,r,T){ var es=v(t,r,"EventSubtype"), cd=v(t,r,"CertDesc");
@@ -2014,9 +2128,11 @@ var RULES={
     if(oc.a>0) T.push([2,"NOT-BLOCKED"]); else if(oc.u>0) T.push([1,"OUTCOME-UNKNOWN"]); },
   utm_app:function(t,r,T){ var cat=v(t,r,"Category"), oc=outc3(t,r);
     var app=v(t,r,"App"), vpnIf=/(^|, )ssl\./i.test(v(t,r,"Interfaces"));
-    if(REMOTE_EXEC_RE.test(app)) T.push([3,"REMOTE-EXEC"]);
+    /* signatures are observations of attempts: the outcome rides on the tag (allowed / blocked / unknown), and an allowed
+       signature still does not prove the command ran or the host answered */
+    if(REMOTE_EXEC_RE.test(app)) T.push(oc.a>0?[3,"REMOTE-EXEC"]:(oc.u>0?[3,"REMOTE-EXEC-OUTCOME-UNKNOWN"]:[2,"REMOTE-EXEC-BLOCKED"]));
     else if(RISKY_APPCAT[cat]) T.push(oc.a>0?[3,cat.toUpperCase()+"-ALLOWED"]:(oc.u>0?[2,cat.toUpperCase()+"-OUTCOME-UNKNOWN"]:[2,cat.toUpperCase()]));
-    if(/^(Ping|ICMP)/i.test(app) && n(t,r,"Destinations")>=50) T.push([vpnIf?3:2,"HOST-DISCOVERY"]);
+    if(/^(Ping|ICMP)/i.test(app) && n(t,r,"Destinations")>=50) T.push(oc.a>0||oc.u>0?[vpnIf?3:2,"HOST-DISCOVERY"]:[2,"HOST-DISCOVERY-BLOCKED"]);
     if(vpnIf && (REMOTE_EXEC_RE.test(app) || RISKY_APPCAT[cat])) T.push([1,"FROM-VPN"]);
     if(/critical/i.test(v(t,r,"Risk"))) T.push([1,"CRITICAL-RISK"]); },
   utm_web:function(t,r,T){ if(!MAL_CAT_RE.test(v(t,r,"Category"))) return; var oc=outc3(t,r);
@@ -2056,8 +2172,9 @@ function computeFlags(){
   SSL_HOME=""; var t=TABLES.vpn_ssl;
   if(t){ var cc={}, best=0; for(var i=0;i<t.rows.length;i++){ var c=v(t,t.rows[i],"Country"), up=n(t,t.rows[i],"TunnelUp"); if(c&&up){ cc["#"+c]=(cc["#"+c]||0)+up; if(cc["#"+c]>best){ best=cc["#"+c]; SSL_HOME=c; } } } }
   /* FortiClient endpoints: how many different accounts used each device name (SHARED-DEVICE) */
+  var sc=(DATA&&DATA.scopes)||[]; MULTISCOPE=sc.length>1;
   ENDP_HOSTUSERS={}; t=TABLES.vpn_endpoints;
-  if(t){ for(i=0;i<t.rows.length;i++){ var hk="#"+String(v(t,t.rows[i],"Hostname")).toLowerCase(), uk=String(v(t,t.rows[i],"User")).toLowerCase();
+  if(t){ for(i=0;i<t.rows.length;i++){ var hk=sk(t,t.rows[i],v(t,t.rows[i],"Hostname")), uk=String(v(t,t.rows[i],"User")).toLowerCase();
     var o=ENDP_HOSTUSERS[hk]; if(!o) o=ENDP_HOSTUSERS[hk]={n:0,u:{}}; if(!o.u["#"+uk]){ o.u["#"+uk]=1; o.n++; } } }
   delete TABLES.ioc_view;
   /* viewer-side IOC matches: every table row containing a term, gathered on the IOC tab - works the moment
@@ -2095,6 +2212,18 @@ function buildFindings(){
   if(DATA.filesFailed || DATA.filesPartial){ var bf=[]; t=tbl("files");
     for(i=0;i<t.rows.length;i++){ if(t.flags[i].s>=3) bf.push(v(t,t.rows[i],"File")+" ("+v(t,t.rows[i],"Status")+")"); }
     addF(4,"Input incomplete: "+nf(DATA.filesFailed||0)+" file(s) could not be read, "+nf(DATA.filesPartial||0)+" read only partially - every table below is missing their lines",topList(bf,6)+". Sources > Files has the error for each. Fix or re-export those files and process again before relying on absence of evidence.","src","files",""); }
+  /* evidence identity and time basis - how the totals below were counted */
+  var st0=DATA.stats||{};
+  if(st0.dupFiles){ var dl=[]; t=tbl("files"); for(i=0;i<t.rows.length;i++){ if(v(t,t.rows[i],"DuplicateOf")) dl.push(v(t,t.rows[i],"File")+" = "+v(t,t.rows[i],"DuplicateOf")); }
+    if(st0.countDuplicates) addF(3,nf(st0.dupFiles)+" input file"+(st0.dupFiles===1?" is a byte-identical copy":"s are byte-identical copies")+" of other inputs and WERE COUNTED AGAIN - every total from those log types includes the same records more than once",topList(dl,4)+". The run was processed with 'count identical duplicate files'. Re-process without it to count each piece of evidence once.","src","files","");
+    else addF(1,nf(st0.dupFiles)+" input file"+(st0.dupFiles===1?" is a byte-identical copy":"s are byte-identical copies")+" of other inputs - each counted once ("+fmtBytes(st0.dupBytes||0)+" not double-counted)",topList(dl,4)+". Both paths stay listed on Sources > Files (DuplicateOf, SHA256). Only whole identical files are merged - repeated or overlapping lines across different exports are counted as they are.","src","files",""); }
+  if(st0.dupPaths) addF(0,"The same file was given more than once ("+nf(st0.dupPaths)+"x, e.g. selected twice or inside a selected folder) - read once","","src","files","");
+  if(st0.utcUnknown) addF(2,nf(st0.utcUnknown)+(st0.utcUnknown===1?" log line carries":" log lines carry")+" neither an epoch time (eventtime) nor a timezone (tz) - their UTC time is unknown","They keep the firewall's local clock (Local_Device) and are counted in every table, but have no Time_UTC: they are left out of UTC ordering, coverage spans, UTC activity charts and timing correlations (fail-then-success), and the case window does not exclude them. If the device's offset is known, re-process with 'assume device UTC offset' - it is recorded on each affected row and in the run.","src","coverage","");
+  if(st0.utcAssumed) addF(1,nf(st0.utcAssumed)+(st0.utcAssumed===1?" log line had":" log lines had")+" no eventtime / tz - their UTC time uses the analyst-supplied offset "+(st0.assumeTz||"?")+" (an assumption)","Affected rows show '(tz assumed "+(st0.assumeTz||"")+")' in Local_Device. Confirm the firewall's timezone setting for that period.","src","coverage","");
+  var scs=DATA.scopes||[];
+  if(scs.length>1){ var scl=[], unid=0, idd=0; for(i=0;i<scs.length;i++){ scl.push(scs[i].device+" ("+nf(scs[i].lines)+")"); if(/^\(unidentified\)/.test(scs[i].device)) unid+=scs[i].lines; else idd++; }
+    if(unid && idd) addF(2,nf(unid)+(unid===1?" line carries":" lines carry")+" no devname / devid beside logs from named firewalls - they are kept as a separate '(unidentified)' firewall and never correlated with the named ones","Scopes: "+topList(scl,5)+". If those lines belong to one of the named firewalls, process that firewall's logs in a run of their own.","src","devices","");
+    else addF(0,"Logs from "+scs.length+" firewall / VDOM scopes - every correlation (fail-then-success, account changes, VPN accounts) is kept within one scope","Scopes: "+topList(scl,6)+". The Device column on each table says which scope a row belongs to.","src","devices",""); }
   if(!DATA.stats) addF(0,"This run was written by an older version ("+(DATA.appVersion||"?")+") - outcome totals, priority previews and input-completeness checks are not in it","Security-profile outcomes are read from each row's action list instead (an allowed action anywhere on a row counts as allowed). Re-process the logs with this version for exact, full-data results.","src","files","");
   if(DATA.stats && DATA.stats.roleFallbackSessions)
     addF(0,nf(DATA.stats.roleFallbackSessions)+" traffic sessions had no usable interface role - direction (Internet vs internal) was taken from the address class","FortiOS marks some interfaces (IPsec tunnels, loopbacks, zones) with role 'undefined'. VPN sessions are treated as internal; for the rest, public addresses count as Internet. If the site uses public address space internally, read the Traffic tables with that in mind.","trf","traffic_services","");
@@ -2136,20 +2265,21 @@ function buildFindings(){
     for(k=0;k<tf.length;k++){ var tg=tf[k][1];
       if(tg==="MFA-DISABLED") mfa.push(v(t,r,"CfgObj")+" (by "+v(t,r,"User")+", "+v(t,r,"Time_UTC")+" UTC)");
       if(/^ACCOUNT-(ADDED|DELETED|RENAMED)$|^SUPER-ADMIN-CREATED$/.test(tg)){ var an=String(v(t,r,"CfgObj"));
-        accL.push(String(v(t,r,"Action")).toLowerCase()+" "+String(v(t,r,"CfgPath")).replace(/^system\./,"")+" "+an+(tg==="SUPER-ADMIN-CREATED"?" [super_admin]":"")+" ("+v(t,r,"User")+", "+v(t,r,"Time_UTC")+")");
-        if(!accN["#"+an.toLowerCase()]) accN["#"+an.toLowerCase()]=dn[String(v(t,r,"Action")).toLowerCase()]||"changed"; } } }
+        accL.push(String(v(t,r,"Action")).toLowerCase()+" "+String(v(t,r,"CfgPath")).replace(/^system\./,"")+" "+an+(tg==="SUPER-ADMIN-CREATED"?" [super_admin]":"")+" ("+v(t,r,"User")+", "+v(t,r,"Time_UTC")+")"+devTag(t,r));
+        var ak=sk(t,r,an); if(!accN[ak]) accN[ak]={what:dn[String(v(t,r,"Action")).toLowerCase()]||"changed", name:an, dev:scopeOf(t,r)}; } } }
   /* successful admin logins per account (admin_sessions keeps every public-source login in its preview). An added account
      only counts when it logged in from an address no long-standing admin used - new staff working from the office NAT
-     are not news; a deleted / renamed account that had Internet logins always counts */
+     are not news; a deleted / renamed account that had Internet logins always counts. Everything is joined within one
+     firewall / VDOM scope: an account changed on FG-A says nothing about a same-named login on FG-B. */
   var ses=tbl("admin_sessions"), okIp={}, estIp={}, hot=[], hotDel=false;
-  for(i=0;i<ses.rows.length;i++){ r=ses.rows[i]; if(v(ses,r,"Event")!=="login ok") continue; var su2=String(v(ses,r,"User")).toLowerCase(), sip=v(ses,r,"SrcIP");
-    var ob=okIp["#"+su2]; if(!ob) ob=okIp["#"+su2]={n:0,ips:{},list:[]}; ob.n++; if(!ob.ips["#"+sip]){ ob.ips["#"+sip]=1; ob.list.push(sip); }
-    if(!accN["#"+su2]) estIp["#"+sip]=1; }
-  for(var ak3 in accN){ if(!accN.hasOwnProperty(ak3) || !okIp[ak3]) continue; var oi=okIp[ak3], pubs=[], fresh=[];
-    for(k=0;k<oi.list.length;k++){ if(!isPublicIp(oi.list[k])) continue; pubs.push(oi.list[k]); if(!estIp["#"+oi.list[k]]) fresh.push(oi.list[k]); }
-    var del=accN[ak3]!=="added";
+  for(i=0;i<ses.rows.length;i++){ r=ses.rows[i]; if(v(ses,r,"Event")!=="login ok") continue; var su2=sk(ses,r,v(ses,r,"User")), sip=v(ses,r,"SrcIP");
+    var ob=okIp[su2]; if(!ob) ob=okIp[su2]={n:0,ips:{},list:[]}; ob.n++; if(!ob.ips["#"+sip]){ ob.ips["#"+sip]=1; ob.list.push(sip); }
+    if(!accN[su2]) estIp[scopeOf(ses,r)+"\u0001"+sip]=1; }
+  for(var ak3 in accN){ if(!accN.hasOwnProperty(ak3) || !okIp[ak3]) continue; var oi=okIp[ak3], ac3=accN[ak3], pubs=[], fresh=[];
+    for(k=0;k<oi.list.length;k++){ if(!isPublicIp(oi.list[k])) continue; pubs.push(oi.list[k]); if(!estIp[ac3.dev+"\u0001"+oi.list[k]]) fresh.push(oi.list[k]); }
+    var del=ac3.what!=="added";
     if(!pubs.length || (!del && !fresh.length)) continue; if(del) hotDel=true;
-    hot.push(ak3.substring(1)+" ("+accN[ak3]+"; "+nf(oi.n)+" admin login"+(oi.n===1?"":"s")+" from "+topList(del?pubs:fresh,3)+")"); }
+    hot.push(ac3.name+(MULTISCOPE&&ac3.dev?(" ["+ac3.dev+"]"):"")+" ("+ac3.what+"; "+nf(oi.n)+" admin login"+(oi.n===1?"":"s")+" from "+topList(del?pubs:fresh,3)+")"); }
   if(hot.length) addF(hotDel?4:3,"Admin accounts added / deleted / renamed in these logs that had logged in from the Internet: "+topList(hot,4),"An admin account used from public addresses and later deleted is the pattern of an attacker-made admin being cleaned up (by the intruder or the responder). A newly added account logging in from an address no existing admin used needs the same question: who created it and what changed while it was in use - Admin access > Successful logins, Config changes searched for the name."+part(ses),"adm","admin_sessions","");
   if(accL.length) addF(3,nf(accL.length)+" admin / local-user account change"+(accL.length===1?"":"s")+" (added, deleted, renamed): "+topList(accL,4),"New admins (especially super_admin) and local VPN users are the usual FortiGate persistence; a burst of deletions is often clean-up - by the attacker or the responder. Confirm each with the firewall owner."+part(t),"cfg","config_changes","");
   if(mfa.length) addF(3,"Two-factor authentication removed from "+nf(mfa.length)+" account"+(mfa.length===1?"":"s")+": "+topList(mfa,3),"With FortiToken disabled a stolen password alone opens the VPN / admin login - a common step around an account takeover.","cfg","config_changes","two-factor");
@@ -2158,28 +2288,36 @@ function buildFindings(){
   for(i=0;i<t.rows.length;i++){ var tf2=t.flags[i].t; for(k=0;k<tf2.length;k++) if(tf2[k][1]==="CONFIG-EXPORT"){ var ck=v(t,t.rows[i],"User")+" via "+v(t,t.rows[i],"UI_Src"); cx["#"+ck]=(cx["#"+ck]||0)+1; } }
   for(var cxk in cx) if(cx.hasOwnProperty(cxk)) cxl.push(cxk.substring(1)+" ("+cx[cxk]+"x)");
   if(cxl.length) addF(2,"Firewall configuration file downloaded via the GUI: "+topList(cxl,4),"The config file holds admin password hashes, VPN pre-shared keys, LDAP / RADIUS secrets and the whole network map - intruders download it right after an admin takeover. Confirm each download with the admin named; one from an address that also appears in Internet admin logins matters most."+part(t),"cfg","system_notable","downloaded");
-  /* daemon crashes and the firmware they reveal */
-  var fw=(DATA.firmware&&DATA.firmware.version)?DATA.firmware:null, cves=fw?fwCves(fw.version):[], vcv=[], acv=[];
-  for(i=0;i<cves.length;i++){ acv.push(cves[i].id); if(cves[i].vpn) vcv.push(cves[i].id); }
-  /* earlier firmware in the same logs (upgrades): a version that was vulnerable while the logs were written still matters */
-  var hist=(fw&&fw.history)||[], path=[], early=[], earlyVpn=false;
-  for(i=0;i<hist.length;i++){ path.push(hist[i].version); if(hist[i].version===fw.version) continue; var hc=fwCves(hist[i].version), hid=[];
-    for(k=0;k<hc.length;k++){ hid.push(hc[k].id); if(hc[k].vpn) earlyVpn=true; }
-    if(hid.length) early.push(hist[i].version+" (until "+hist[i].lastUtc+" UTC: "+hid.join(", ")+")"); }
-  var pathTxt=path.length>1?(" Firmware changed during the logs: "+path.join(" -> ")+"."):"";
-  t=tbl("app_crashes"); var sslc=null, othc=[], othx=0;
-  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; var ca=v(t,r,"Application"); if(ca==="sslvpnd") sslc=r; else { othc.push(ca+" ("+nf(n(t,r,"Crashes"))+")"); if(EXPOSED_DAEMON_RE.test(ca)) othx++; } }
-  if(sslc){ var nc=n(t,sslc,"Crashes"), cfv=String(v(t,sslc,"Firmware")).match(/\d+\.\d+\.\d+/g)||(fw?[fw.version]:[]), ccv={}, ccl=[];
+  /* daemon crashes and the firmware they reveal - judged PER FIREWALL / VDOM scope (DATA.firmware.devices; runs before
+     v0.4.1 carry one top-level version) */
+  var fwAll=(DATA.firmware&&DATA.firmware.version)?DATA.firmware:null, fwDevs=[];
+  if(fwAll){ if(fwAll.devices && fwAll.devices.length) fwDevs=fwAll.devices; else fwDevs=[{device:"", version:fwAll.version, build:fwAll.build, seenUtc:fwAll.seenUtc, source:fwAll.source, model:fwAll.model}]; }
+  var vpnUsed=tbl("vpn_ssl").total>0;
+  t=tbl("app_crashes"); var sslcs=[], othc=[], othx=0;
+  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; var ca=v(t,r,"Application"); if(ca==="sslvpnd") sslcs.push(r); else { othc.push(ca+" ("+nf(n(t,r,"Crashes"))+")"+devTag(t,r)); if(EXPOSED_DAEMON_RE.test(ca)) othx++; } }
+  for(var sci=0;sci<sslcs.length;sci++){ var sslc=sslcs[sci], nc=n(t,sslc,"Crashes"), cdev=scopeOf(t,sslc), cfw=null;
+    for(k=0;k<fwDevs.length;k++) if(fwDevs[k].device===cdev || !fwDevs[k].device) cfw=fwDevs[k];
+    var cfv=String(v(t,sslc,"Firmware")).match(/\d+\.\d+\.\d+/g)||(cfw?[cfw.version]:[]), ccv={}, ccl=[];
     /* judge the crash on the firmware it happened under (the crash dump names it), not on what runs now */
     for(i=0;i<cfv.length;i++){ var cc=fwCves(cfv[i]); for(k=0;k<cc.length;k++) if(cc[k].vpn && !ccv[cc[k].id]){ ccv[cc[k].id]=1; ccl.push(cc[k].id); } }
-    addF((ccl.length||!cfv.length)?4:3,"SSL-VPN daemon (sslvpnd) crashed "+nf(nc)+" time"+(nc===1?"":"s")+" (signal "+v(t,sslc,"Signals")+")"+(cfv.length?(" on FortiOS "+cfv.join(" / ")+(ccl.length?(", a version vulnerable to "+ccl.join(", ")):"")):""),
+    addF((ccl.length||!cfv.length)?4:3,"SSL-VPN daemon (sslvpnd) crashed "+nf(nc)+" time"+(nc===1?"":"s")+" (signal "+v(t,sslc,"Signals")+")"+(cfv.length?(" on FortiOS "+cfv.join(" / ")+(ccl.length?(", a version vulnerable to "+ccl.join(", ")):"")):"")+devTag(t,sslc),
       "Crash days: "+v(t,sslc,"Days")+". Fortinet publishes 'Application crashed ... application: sslvpnd ... Signal 11 received' as the log indicator of exploitation attempts against the SSL-VPN heap overflows (CVE-2022-42475 and later). Treat the firewall as possibly compromised: follow the PSIRT advisory's file / process checks, rotate VPN and admin credentials, and line the crash times up with VPN logins and admin sessions.","cfg","app_crashes",""); }
   if(othc.length) addF(othx?2:1,"Other daemon crashes: "+topList(othc,5),"Crashes of network-facing daemons (httpsd, fgfmd, node) can be exploitation attempts too; others are usually bugs or memory pressure (see conserve-mode events).","cfg","app_crashes","");
-  if(fw){ var fwt="FortiOS "+fw.version+" build "+fw.build+(fw.model?(" ("+fw.model+")"):"");
+  var fwHist=(fwAll&&fwAll.history)||[];
+  for(var fdi=0;fdi<fwDevs.length;fdi++){ var fw=fwDevs[fdi], dTag=(MULTISCOPE&&fw.device)?(" ["+fw.device+"]"):"";
+    var cves=fwCves(fw.version), vcv=[], acv=[]; for(i=0;i<cves.length;i++){ acv.push(cves[i].id); if(cves[i].vpn) vcv.push(cves[i].id); }
+    /* earlier firmware of the same firewall (upgrades): a version that was vulnerable while the logs were written still matters */
+    var path=[], early=[], earlyVpn=false;
+    for(i=0;i<fwHist.length;i++){ var hh=fwHist[i]; if(fw.device && hh.device!=null && hh.device!==fw.device) continue;
+      path.push(hh.version); if(hh.version===fw.version) continue; var hc=fwCves(hh.version), hid=[];
+      for(k=0;k<hc.length;k++){ hid.push(hc[k].id); if(hc[k].vpn) earlyVpn=true; }
+      if(hid.length) early.push(hh.version+" (until "+hh.lastUtc+" UTC: "+hid.join(", ")+")"); }
+    var pathTxt=path.length>1?(" Firmware changed during the logs: "+path.join(" -> ")+"."):"";
+    var fwt="FortiOS "+fw.version+" build "+fw.build+(fw.model?(" ("+fw.model+")"):"")+dTag;
     if(cves.length){ var cl=[]; for(i=0;i<cves.length;i++) cl.push(cves[i].id+" - "+cves[i].what+" (fixed in "+cves[i].fix+")");
-      addF((vcv.length && (tbl("vpn_ssl").total || sslc))?3:2,fwt+" is affected by "+cves.length+" FortiOS vulnerabilit"+(cves.length===1?"y":"ies")+" exploited in the wild: "+acv.join(", "),
+      addF((vcv.length && (vpnUsed || sslcs.length))?3:2,fwt+" is affected by "+cves.length+" FortiOS vulnerabilit"+(cves.length===1?"y":"ies")+" exploited in the wild: "+acv.join(", "),
         cl.join("; ")+". Version read from a '"+fw.source+"' event at "+fw.seenUtc+" UTC - confirm the running build against Fortinet PSIRT."+pathTxt+(early.length?(" Earlier versions: "+early.join("; ")+"."):"")+(/^(5|6)\./.test(fw.version)?" FortiOS 6.4 and older are end-of-life branches - no further fixes.":""),"cfg",t.total?"app_crashes":"event_summary",""); }
-    else if(early.length) addF((earlyVpn && (tbl("vpn_ssl").total || sslc))?3:2,"The firewall ran FortiOS with in-the-wild vulnerabilities during these logs: "+topList(early,3)+" - now "+fwt,
+    else if(early.length) addF((earlyVpn && (vpnUsed || sslcs.length))?3:2,"The firewall ran FortiOS with in-the-wild vulnerabilities during these logs: "+topList(early,3)+" - now "+fwt,
         "The upgrade removed the bugs, not anything planted through them: Fortinet has documented intruders keeping access across upgrades (e.g. a symlink left in the SSL-VPN language-file folder). Check the period before the upgrade for SSL-VPN / admin compromise and follow the PSIRT post-exploitation checks."+pathTxt+(/^(5|6)\./.test(fw.version)?" FortiOS 6.4 and older are end-of-life branches - no further fixes.":""),"cfg","system_notable","image");
     else addF(0,"Firmware seen in the logs: "+fwt+" - none of the tracked in-the-wild FortiOS CVEs apply","Version read from a '"+fw.source+"' event at "+fw.seenUtc+" UTC."+pathTxt+" Tracked: "+(function(){ var a=[]; for(var z=0;z<FW_CVES.length;z++) a.push(FW_CVES[z].id); return a.join(", "); })()+".","cfg","event_summary",""); }
   /* the firewall's own Security Rating audit */
@@ -2195,9 +2333,10 @@ function buildFindings(){
   /* remote-access accounts: generic names, PPTP, one account from many places */
   var gen={}, pptpU={}, srcU={};
   for(i=0;i<t.rows.length;i++){ r=t.rows[i]; var lg=n(t,r,"TunnelUp")+n(t,r,"PPPAuthOK"); if(!lg) continue; var vu2=v(t,r,"User"), vip=v(t,r,"RemoteIP");
-    if(GENERIC_RE.test(vu2)){ var g=gen["#"+vu2]; if(!g) g=gen["#"+vu2]={n:0,ips:{},ni:0}; g.n+=lg; if(!g.ips["#"+vip]){ g.ips["#"+vip]=1; g.ni++; } }
-    if(/pptp|l2tp/i.test(v(t,r,"TunnelTypes"))) pptpU["#"+vu2]=(pptpU["#"+vu2]||0)+lg;
-    var su=srcU["#"+vu2]; if(!su) su=srcU["#"+vu2]={n:0,ips:{}}; if(!su.ips["#"+vip]){ su.ips["#"+vip]=1; su.n++; } }
+    var uLbl="#"+vu2+devTag(t,r);   // one entry per account per firewall / VDOM scope
+    if(GENERIC_RE.test(vu2)){ var g=gen[uLbl]; if(!g) g=gen[uLbl]={n:0,ips:{},ni:0}; g.n+=lg; if(!g.ips["#"+vip]){ g.ips["#"+vip]=1; g.ni++; } }
+    if(/pptp|l2tp/i.test(v(t,r,"TunnelTypes"))) pptpU[uLbl]=(pptpU[uLbl]||0)+lg;
+    var su=srcU[uLbl]; if(!su) su=srcU[uLbl]={n:0,ips:{}}; if(!su.ips["#"+vip]){ su.ips["#"+vip]=1; su.n++; } }
   var genL=[], genPub=0; for(var gk in gen) if(gen.hasOwnProperty(gk)){ var gi=keys(gen[gk].ips); for(k=0;k<gi.length;k++) if(isPublicIp(gi[k])) genPub++;
     genL.push(gk.substring(1)+" ("+nf(gen[gk].n)+" logins from "+gen[gk].ni+" address"+(gen[gk].ni===1?"":"es")+": "+topList(gi,3)+")"); }
   if(genL.length) addF(genPub>=3?4:3,"Remote-access VPN logins with a shared / generic account: "+topList(genL,3),"Accounts like guest, test, admin or vpn cannot be tied to a person, often keep default or weak passwords, and are a favourite intruder foothold (guessed, or bought from an access broker). Disable the account, then follow what its sessions reached: its tunnel IPs in Application control and Traffic, and its devices in FortiClient endpoints."+part(t),"vpn","vpn_ssl","");
@@ -2251,13 +2390,21 @@ function buildFindings(){
   if(!aps.has){ for(i=0;i<t.rows.length;i++){ if(t.flags[i].s>=3 && RISKY_APPCAT[v(t,t.rows[i],"Category")]) aps.a++; } }   // older run: allowed rows from the per-row flags
   if(ral.length) addF(aps.a?3:2,"Remote-access / proxy / P2P applications in use: "+topList(ral,5)+" - "+(aps.has?outc(aps):(aps.a?(aps.a+" host/app pairs allowed (older run - from the Actions column)"):"outcomes from the Actions column (older run)")),"Attackers favour remote-access tools (AnyDesk, TeamViewer, ScreenConnect) for hands-on access; blocked attempts still show which hosts run the client."+part(t),"utm","utm_app","");
   /* remote execution and host discovery seen by application control (signatures, so they show even inside allowed traffic) */
-  t=tbl("utm_app"); var rx=[], rxGen=false, hd=[], hdVpn=false;
-  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; var ap2=v(t,r,"App"), us2=String(v(t,r,"Users")).replace(/ \(\d+\)/g,""), viaVpn=/(^|, )ssl\./i.test(v(t,r,"Interfaces"));
-    var who=v(t,r,"SrcIP")+(us2?(" ("+us2+")"):"");
-    if(REMOTE_EXEC_RE.test(ap2)){ rx.push(who+" "+ap2+" -> "+nf(n(t,r,"Destinations"))+" host"+(n(t,r,"Destinations")===1?"":"s")+(viaVpn?" over the VPN":"")); if(GENERIC_RE.test(us2.split(", ")[0])) rxGen=true; }
-    var tf4=t.flags[i].t; for(k=0;k<tf4.length;k++) if(tf4[k][1]==="HOST-DISCOVERY"){ hd.push(who+" pinged "+nf(n(t,r,"Destinations"))+(t.ix["Destinations"]!=null&&n(t,r,"Destinations")>=500?"+":"")+" hosts"+(viaVpn?" over the VPN":"")); if(viaVpn) hdVpn=true; } }
-  if(rx.length) addF(rxGen?4:3,"Remote execution over the network seen by application control: "+topList(rx,4),"WMI process creation (Win32_Process), service control (PsExec-style), PowerShell remoting and WinRM are how intruders run commands on other machines. Confirm the source is an admin jump host - a VPN client or ordinary workstation doing this is lateral movement."+part(t),"utm","utm_app","");
-  if(hd.length) addF(hdVpn?3:2,"Host discovery (ping sweeps): "+topList(hd,3),"One host pinging dozens or hundreds of internal addresses is network reconnaissance - typically the first thing an intruder does with a new VPN session or foothold."+part(t),"utm","utm_app","ping");
+  /* severity policy (explicit): any allowed signature -> HIGH (CRITICAL when the account is generic); outcome unknown ->
+     HIGH; blocked only -> MEDIUM (attempts still worth a look). The text always carries the outcome counts and says
+     these are observed signatures / attempts - not proof that a command ran or that a pinged host answered. */
+  t=tbl("utm_app"); var rx=[], rxA=0, rxU=0, rxB=0, rxGen=false, hd=[], hdA=false, hdVpn=false;
+  function ocTxt(o){ var p=[]; if(o.a) p.push(nf(o.a)+" allowed"); if(o.b) p.push(nf(o.b)+" blocked"); if(o.u) p.push(nf(o.u)+" outcome unknown"); return p.join(", "); }
+  for(i=0;i<t.rows.length;i++){ r=t.rows[i]; var ap2=v(t,r,"App"), us2=String(v(t,r,"Users")).replace(/ \(\d+\)/g,""), viaVpn=/(^|, )ssl\./i.test(v(t,r,"Interfaces")), o2=outc3(t,r);
+    var who=v(t,r,"SrcIP")+(us2?(" ("+us2+")"):"")+devTag(t,r);
+    if(REMOTE_EXEC_RE.test(ap2)){ rx.push(who+" "+ap2+" towards "+nf(n(t,r,"Destinations"))+" host"+(n(t,r,"Destinations")===1?"":"s")+(viaVpn?" over the VPN":"")+" ["+ocTxt(o2)+"]");
+      rxA+=o2.a; rxU+=o2.u; rxB+=o2.b; if(o2.a && GENERIC_RE.test(us2.split(", ")[0])) rxGen=true; }
+    var tf4=t.flags[i].t; for(k=0;k<tf4.length;k++) if(/^HOST-DISCOVERY/.test(tf4[k][1])){ var nd=n(t,r,"Destinations");
+      hd.push(who+" sent pings to "+nf(nd)+(nd>=500?"+":"")+" addresses"+(viaVpn?" over the VPN":"")+" ["+ocTxt(o2)+"]"); if(o2.a||o2.u){ hdA=true; if(viaVpn) hdVpn=true; } } }
+  if(rx.length){ var rxAll=(rxA||rxU)?"":"blocked ";
+    addF(rxA?(rxGen?4:3):(rxU?3:2),"Remote-execution "+rxAll+"signatures seen by application control ("+ocTxt({a:rxA,b:rxB,u:rxU})+"): "+topList(rx,4),
+      "WMI process creation (Win32_Process), service control (PsExec-style), PowerShell remoting and WinRM are how intruders run commands on other machines. These are signatures the firewall observed: allowed means the traffic passed, not that the command ran; blocked means it was attempted and stopped - still worth knowing who tried. Confirm whether the source is an admin jump host - a VPN client or ordinary workstation doing this is lateral movement."+part(t),"utm","utm_app",""); }
+  if(hd.length) addF(hdA?(hdVpn?3:2):2,"Host-discovery attempts (ping sweeps"+(hdA?"":", blocked")+"): "+topList(hd,3),"One source pinging dozens or hundreds of internal addresses is network reconnaissance - typically the first thing an intruder does with a new VPN session or foothold. The count is of addresses pinged (attempts), not of hosts that answered."+part(t),"utm","utm_app","ping");
   /* SSL inspection: server certificates on FortiGuard's blocklist */
   t=tbl("utm_ssl"); var bc=[], bcN=0;
   for(i=0;i<t.rows.length;i++){ if(t.flags[i].s<3) continue; r=t.rows[i]; bcN+=n(t,r,"Count");
@@ -2552,7 +2699,8 @@ var COL_TIPS={
   "TunnelDown":"Tunnel closures","TunnelIPs":"Addresses assigned to the VPN client","Phase1Err":"IKE phase-1 negotiation errors","Phase1OK":"Successful IKE phase-1 negotiations",
   "Severity":"Severity of the IPS signature","Attack":"IPS signature name","Category":"Category FortiGuard assigned","Risk":"FortiGuard application risk rating","Count":"Events in this row",
   "Hits":"Matching raw log lines","Term":"The IOC term","RawLine":"The full raw log line","File":"Source file (path relative to the input)","Path":"Full path of the source file",
-  "Status":"What happened to the file: read, PARTIAL, FAILED or skipped","Lines":"Lines read","LogTypes":"Log type/subtype counts in the file",
+  "Status":"What happened to the file: read, PARTIAL, FAILED, skipped, or duplicate (byte-identical to another input)","DuplicateOf":"The input this file is a byte-identical copy of","SHA256":"SHA-256 of the file (computed for files that share a size with another input)",
+  "Device":"Firewall / VDOM scope the row came from: devname (devid) / vdom, or (unidentified) when the log carries neither - correlations never cross scopes","Lines":"Lines read","LogTypes":"Log type/subtype counts in the file",
   "PPPAuthOK":"Successful PPTP (PPP) authentications from the system log","TunnelTypes":"VPN kinds seen: ssl-web, ssl-tunnel, pptp...",
   "Hostname":"Device name FortiClient reported","Connections":"FortiClient connections added","Closes":"FortiClient connections closed","ClientIPs":"Distinct client-side addresses (the device's own IP)",
   "TopClientIPs":"Most frequent client-side addresses","PublicClientIP":"Client-side addresses that are public - the device sat directly on the Internet","FctUIDs":"FortiClient installation IDs","ConnTypes":"sslvpn / ipsec",
@@ -2587,11 +2735,13 @@ var FLAG_TIPS={
   "CRITICAL-CHECKS-FAILING":"The latest Security Rating audit has critical checks failing","HIGH-CHECKS-FAILING":"The latest Security Rating audit has high checks failing",
   "MALICIOUS-CERT":"The server presented a certificate on FortiGuard's blocklist (e.g. Ransomware C&C)","CERT-PROBLEM":"Certificate anomaly (untrusted / invalid / revoked)",
   "DETECT-ONLY":"The DoS policy only logged this (monitor mode) - nothing was mitigated","SCAN":"Port scan / sweep","PUBLISHED-SERVER":"The target is an internal server reached from the Internet through a VIP",
-  "REMOTE-EXEC":"Remote execution protocol (WMI process create, service control / PsExec, PowerShell remoting, WinRM) - lateral movement unless from an admin host",
+  "REMOTE-EXEC":"Remote-execution signature (WMI process create, service control / PsExec, PowerShell remoting, WinRM) with allowed events - the traffic passed (not proof the command ran); lateral movement unless from an admin host",
   "HOST-DISCOVERY":"One source pinging 50+ hosts - network reconnaissance","FROM-VPN":"Seen from an SSL-VPN client (ssl.* interface)",
   "MFA-DISABLED":"Two-factor authentication removed from an account","SUPER-ADMIN-CREATED":"A new admin with the super_admin profile",
   "ACCOUNT-ADDED":"An admin / local user / API user was created","ACCOUNT-DELETED":"An admin / local user / API user was deleted","ACCOUNT-RENAMED":"An admin / local user was renamed",
-  "CONFIG-EXPORT":"The firewall configuration file was downloaded (holds password hashes, VPN keys, secrets)","LOG-EXPORT":"Logs were downloaded from the GUI"
+  "CONFIG-EXPORT":"The firewall configuration file was downloaded (holds password hashes, VPN keys, secrets)","LOG-EXPORT":"Logs were downloaded from the GUI",
+  "REMOTE-EXEC-BLOCKED":"Remote-execution signature seen, every event blocked - an attempt that was stopped","REMOTE-EXEC-OUTCOME-UNKNOWN":"Remote-execution signature with an action this app does not recognise - outcome unknown",
+  "HOST-DISCOVERY-BLOCKED":"Ping sweep of 50+ addresses, every event blocked - attempted reconnaissance","DUPLICATE":"Byte-identical to another input - not counted (listed for provenance)","DUPLICATE-COUNTED":"Byte-identical to another input and counted again - totals include duplicate content"
 };
 function flagTip(name){ if(FLAG_TIPS[name]) return FLAG_TIPS[name];
   if(/^IOC/.test(name)) return "Contains an IOC term"+(name.indexOf(":")>0?(" ("+name.substring(name.indexOf(":")+1)+")"):"");
@@ -3189,7 +3339,8 @@ window.onload=function(){ init(); try{ window.setTimeout(checkSelfUpdate,600); }
     </ul>
     <h3>Notes</h3>
     <ul>
-      <li>All times are UTC (from FortiOS <code>eventtime</code>; <code>date</code>+<code>time</code>+<code>tz</code> when it is missing). The device timezone is shown on Overview.</li>
+      <li>All times are UTC (from FortiOS <code>eventtime</code>; <code>date</code>+<code>time</code>+<code>tz</code> when it is missing). A line with neither has an unknown UTC time - its local clock is kept and Overview counts such lines; <b>assume device UTC offset</b> applies a known offset to them as a recorded assumption. The device timezone is shown on Overview.</li>
+      <li><b>Device scope.</b> Every row's <code>Device</code> column names the firewall (devname / devid) and VDOM it came from; correlations never cross scopes. Lines without device fields are one explicit "(unidentified)" scope.</li>
       <li>Only traffic that crosses the firewall is logged - same-subnet traffic never appears, and a policy with logging off leaves no trace.</li>
       <li>FortiAnalyzer CSV exports and CEF-format syslog are not read in this version (key=value only).</li>
       <li>Columns are resizable; Export view writes every row the view shows; Open full CSV opens the complete table (event lists such as config changes, antivirus and the timeline are written to their CSV while the logs are read, so nothing is ever dropped from them; their CSV is in file order).</li>
@@ -3197,7 +3348,7 @@ window.onload=function(){ init(); try{ window.setTimeout(checkSelfUpdate,600); }
       <li><b>Outcomes.</b> Security-profile actions are mapped per record: blocked = blocked / block / deny / dropped / reset / clear_session / attachment-removed / quarantined / replaced; allowed = pass / passthrough / monitored / allow / accept / detected / exempt / log; anything else is counted as unknown and never assumed blocked.</li>
       <li><b>Fail-then-success</b> needs failures that fell in the 24 h before a success (same source, or same account on By username) - totals of failures and successes in any order only get a neutral FAILURES+SUCCESSES tag. Several admins behind one NAT address can still trigger it; check TopUsers.</li>
       <li><b>Traffic direction</b> comes from the interface roles: wan = Internet, lan / dmz = internal. An 'undefined' role on a VPN session (IPsec tunnel, ssl.root) counts as internal; otherwise the address class decides, and Overview says how many sessions needed that fallback.</li>
-      <li><b>Input completeness.</b> Every file under the input is listed on Sources &gt; Files with its status. Multi-member gzip files are followed member by member; unreadable, corrupt or partly-decoded files raise a CRITICAL finding.</li>
+      <li><b>Input completeness.</b> Every file under the input is listed on Sources &gt; Files with its status. Byte-identical copies are counted once and listed as duplicates (tick <b>count identical duplicate files again</b> to count them). Multi-member gzip files are followed member by member, headers validated (reserved flags, header checksum); unreadable, invalid or partly-decoded files raise a CRITICAL finding.</li>
     </ul>
     <p class="muted" style="font-size:11px">MIT &copy; 2026 Ben Morris - <span class="lnk" onclick="copyFindings()" title="Copy every finding (severity, title, detail) to the clipboard for case notes">copy the findings list to the clipboard</span></p>
   </div>
