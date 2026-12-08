@@ -1,11 +1,11 @@
 # FortiGate Log Analyzer
 
-A single-file Windows GUI (HTA) for triaging **FortiGate / FortiOS logs exactly as they come off the appliance** - the Log & Report "Download" files from the GUI, syslog captures, or FortiAnalyzer raw exports (key=value lines, plain or `.gz`). Point it at a folder of mixed log types and it answers the questions an incident responder asks of a firewall:
+A single-file Windows GUI (HTA) for triaging **FortiGate / FortiOS logs exactly as they come off the appliance** - the Log & Report "Download" files from the GUI, syslog captures, FortiAnalyzer raw exports (key=value lines, plain or `.gz`), or the compressed rolled disk logs copied off the box (FLZ4). Point it at a folder of mixed log types and it answers the questions an incident responder asks of a firewall:
 
 - **Who logged in to it?** Every admin login attempt per source and username, each successful session, and whether the management interface is reachable from the Internet.
 - **What changed?** Every configuration change (path, object, old -> new attributes, who, from where), with admin-account, VIP, policy and logging changes flagged.
-- **Who came in over VPN?** SSL-VPN and PPTP logins per user and source country, password guessing, shared / generic accounts (guest, test, admin...), the device FortiClient reported for each connection (default Windows Server names and public client addresses flagged), and IPsec peers (including Internet IKE scanning).
-- **Is the firewall itself compromised?** SSL-VPN daemon (sslvpnd) crashes - Fortinet's published exploitation indicator - and every FortiOS version the logs reveal (crash dumps, upgrades) checked against FortiOS vulnerabilities exploited in the wild; admin accounts created and later deleted after Internet logins, MFA removed, the config file downloaded.
+- **Who came in over VPN, and what did they do?** Per VPN user: internal addresses tried and answered, data pulled per host, remote execution, Internet relay. SSL-VPN and PPTP logins per user and source country, password guessing, shared / generic accounts (guest, test, admin...), the device FortiClient reported for each connection (default Windows Server names and public client addresses flagged), and IPsec peers (including Internet IKE scanning).
+- **Is the firewall itself compromised?** Sessions the appliance opened on its own: back to an Internet address that had just reached its SSL-VPN or admin port, into the internal network on admin ports, large uploads and unanswered callbacks. SSL-VPN daemon (sslvpnd) crashes - Fortinet's published exploitation indicator - and every FortiOS version the logs reveal (crash dumps, upgrades) checked against FortiOS vulnerabilities exploited in the wild; admin accounts created and later deleted after Internet logins, MFA removed, the config file downloaded.
 - **What was exposed, and what left?** Inbound sessions accepted from the Internet, internal admin-port fan-out (lateral movement), the largest uploads, and Internet destinations by bytes out.
 - **What did the security profiles catch?** Antivirus, IPS, application control (remote-access tools, remote execution such as WMI process creation / PsExec / PowerShell, and ping sweeps flagged), web filter, SSL inspection (servers with blocklisted certificates such as Ransomware C&C) and DoS-policy anomalies.
 - **When?** The Activity over time tab charts admin and VPN logins (success / fail, by method), traffic volume, sessions, malware and other security-profile events, config changes and IOC hits per hour or day - with export coverage gaps hatched so missing data never reads as quiet.
@@ -14,12 +14,13 @@ Part of the DFIR toolkit family (Artifact Finder, the EZ-tool wrappers, Hayabusa
 
 ## How it works
 
-The `.hta` is the launcher and the viewer. A PowerShell engine is embedded in it; on **Process** it is written next to the output and run. The engine's C# core (compiled in-process with Add-Type) streams every line once - roughly **15 seconds per GB** - and writes:
+The `.hta` is the launcher and the viewer. A PowerShell engine is embedded in it; on **Process** it is written next to the output and run. The engine's C# core (compiled in-process with Add-Type) streams every line once - roughly **10 to 20 seconds per GB of log text** - and writes:
 
 | Output | What it is |
 |---|---|
 | `<host>-FortiGate-<stamp>.json` | Every table as a preview of up to 6000 rows, with true totals and full-data outcome counts - what the viewer loads. Priority rows (allowed malware, risky config changes, admin logins from the Internet, accepted inbound sources...) are always kept first. |
 | `<stamp>_<table>.csv` | Every table in full (Open full CSV in the viewer). Event lists stream to disk while the logs are read, so nothing is dropped. |
+| `<stamp>_traffic_rolled_up.csv` | Only on very large inputs: the least significant traffic rows (unanswered probes, denied scans), moved out of memory so nothing is lost. |
 | `runinfo.json` | Family provenance entry (app, host, input, files, triage summary) |
 
 Output goes to `_Processed\<host>\FortiGate-Log-Analyzer\` next to the app. Flag rules and findings live in the viewer, so they can change without reprocessing.
@@ -42,6 +43,9 @@ The full field manual - getting logs off the FortiGate, every tab, the flag refe
 - **Byte-identical input files are counted once.** The same export saved in two folders is one piece of evidence: both paths stay on Sources > Files (DuplicateOf, SHA-256) and Overview discloses it. Tick **count identical duplicate files again** to count every copy. The same path given twice is always read once. Repeated or overlapping lines across different exports are never removed.
 - **Correlations stay within one firewall / VDOM.** Every table row carries its Device scope (devname / devid / VDOM); fail-then-success, account changes, VPN accounts and firmware are joined only within a scope. Lines without devname or devid form one explicit "(unidentified)" scope, and Overview warns when it sits beside named firewalls.
 - Traffic direction comes from the interface roles (`wan` = Internet, `lan` / `dmz` = internal). An `undefined` role on a VPN session counts as internal, so IPsec or SD-WAN overlays with non-RFC1918 addressing are classified correctly; other undefined roles fall back to the address class, and Overview says how many sessions needed that. Bytes use the per-interval deltas, so long sessions are not double-counted.
+- **Sessions are counted once, when they end.** Accepted means let through and answered; NoReply means let through but nothing came back. A private destination routed out of a WAN port counts as internal, not Internet.
+- **The firewall-itself checks need the Local Traffic log.** They show endpoints, sizes and times, not content. SSL-VPN web mode also makes the firewall the source of sessions to bookmarked servers - rule it out first.
+- **Rolled disk logs (FLZ4) are read as they are.** A damaged block is skipped and the file marked partial. A packed format the app cannot decode is refused and reported, never parsed as text.
 - **Input completeness is reported.** Every file under the input gets a status (read, partial, failed, duplicate, not FortiGate); multi-member gzip files are followed member by member, with each member's header checked (reserved flag bits, header checksum) as well as its data CRC; any unreadable, invalid or partly decoded file raises a critical finding.
 - Security-profile outcomes are mapped per record (blocked / allowed / unknown), so one blocked request never hides an allowed one, and an unrecognised action is never assumed blocked. Remote-execution and ping-sweep findings carry those counts and are worded as observed signatures / attempts - an allowed signature is not proof a command ran.
 - "Succeeded after repeated failures" requires failures in the 24 h before the success, not just both in the totals.
