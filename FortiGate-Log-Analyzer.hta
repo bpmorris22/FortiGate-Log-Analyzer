@@ -726,6 +726,9 @@ public class FgBatch {
   public FgBatch(){ for(int i = 0; i < SIZE; i++) D[i] = new Dictionary<string,string>(64, StringComparer.Ordinal); }
 }
 /* first-hand record of the firewall's own sessions, for the connect-back check */
+/* outbound sessions of the firewall, held per source port until the run knows which ports the firewall listens on */
+public class FgRow { public string Dst = "", Port = "", Svc = "", Ctry = "", Src = "", ScopeKey = "", Scope = ""; }
+public class FgPart { public int Lines, N, Acc, Fail, NoRep, Ref; public long S, R, MaxS, MaxR, Dur, First = long.MaxValue, Last = long.MinValue; }
 public struct FgOut { public uint T; public string Port, From; public long S, R; }
 public class FgPeer { public string Key = "", Scope = "", Ip = ""; public List<uint> In = new List<uint>(); public Dictionary<string,long> InPorts = new Dictionary<string,long>(); public List<FgOut> Out = new List<FgOut>(); public bool Ike; }
 
@@ -799,22 +802,28 @@ public static class FgEngine {
   /* every aggregate except the input / coverage / device inventories and the IOC term index is per device+VDOM scope */
   /* a sweep or an Internet scan can touch millions of addresses, one aggregate row each. Past its limit a traffic table
      moves its least significant rows (nothing answered, fewest bytes, fewest sessions) to <stamp>_traffic_rolled_up.csv:
-     memory stays bounded, nothing is lost, and the run says so. A key that comes back later starts a new row. */
+     memory stays bounded, every counter is kept (the name lists - sources, ports, users - are not), and the run says so.
+     A key that comes back later starts a new row. */
   static Dictionary<Dictionary<string,FgAgg>,int> LIMIT = new Dictionary<Dictionary<string,FgAgg>,int>();
   static Dictionary<Dictionary<string,FgAgg>,string> LIMNAME = new Dictionary<Dictionary<string,FgAgg>,string>();
   static Dictionary<string,long> ROLLED = new Dictionary<string,long>(); static long ROLLSESS = 0; static StreamWriter ROLLW; static string ROLLPATH = "";
   static double CAPSCALE = 1;
   static void Limit(Dictionary<string,FgAgg> m, string name, int max){ LIMIT[m] = Math.Max(10, (int)(max * CAPSCALE)); LIMNAME[m] = name; }
+  /* C[3] / C[4] are sent / received in every limited table; these two tables count more bytes beside them */
+  static long RollRcvd(string nm, FgAgg a){ return a.C[4] + (nm == "traffic_internal_src" || nm == "vpn_activity" ? a.C[6] : 0) + (nm == "vpn_activity" ? a.C[8] : 0); }
+  static long RollBytes(string nm, FgAgg a){ return RollRcvd(nm, a) + a.C[3] + (nm == "traffic_internal_src" || nm == "vpn_activity" ? a.C[5] : 0); }
   static void RollUp(Dictionary<string,FgAgg> m, int max){
+    string nm = LIMNAME[m];
     List<KeyValuePair<string,FgAgg>> l = new List<KeyValuePair<string,FgAgg>>(m);
     l.Sort(delegate(KeyValuePair<string,FgAgg> x, KeyValuePair<string,FgAgg> y){ FgAgg a = x.Value, b = y.Value;
-      int c = (a.C[0] > 0 ? 1 : 0).CompareTo(b.C[0] > 0 ? 1 : 0); if(c != 0) return c;
-      c = (a.C[3] + a.C[4]).CompareTo(b.C[3] + b.C[4]); if(c != 0) return c;
+      int c = (a.C[0] > 0 || RollRcvd(nm, a) > 0 ? 1 : 0).CompareTo(b.C[0] > 0 || RollRcvd(nm, b) > 0 ? 1 : 0); if(c != 0) return c;   // answered, or still running with data coming back
+      c = RollBytes(nm, a).CompareTo(RollBytes(nm, b)); if(c != 0) return c;
       c = a.N.CompareTo(b.N); return c != 0 ? c : string.CompareOrdinal(x.Key, y.Key); });
-    if(ROLLW == null){ ROLLW = new StreamWriter(ROLLPATH, false, new UTF8Encoding(true)); CsvRow(ROLLW, new object[]{ "Table", "Key", "Sessions", "Accepted", "Denied", "Failed", "NoReply", "BytesA", "BytesB", "First_UTC", "Last_UTC", "Device" }); }
-    string nm = LIMNAME[m]; int n = l.Count - max;
+    if(ROLLW == null){ ROLLW = new StreamWriter(ROLLPATH, false, new UTF8Encoding(true)); CsvRow(ROLLW, new object[]{ "Table", "Key", "Sessions", "Accepted", "Denied", "Failed", "NoReply", "BytesSent", "BytesRcvd", "InternalSent", "InternalRcvd", "InternetSent", "InternetRcvd", "RemoteDesktopBytes", "Refused", "ViaWan", "LargestSentBytes", "LargestRcvdBytes", "LongestSec", "First_UTC", "Last_UTC", "Device" }); }
+    bool isrc = nm == "traffic_internal_src", vu = nm == "vpn_activity", fo = nm == "fw_outbound", rf = fo || nm == "fw_internal" || nm == "traffic_exposed"; int n = l.Count - max;
     for(int i = 0; i < n; i++){ FgAgg a = l[i].Value; string k = l[i].Key; k = k.Substring(k.IndexOf('\u0001') + 1);
-      CsvRow(ROLLW, new object[]{ nm, k, a.N, a.C[0], a.C[1], a.C[2], a.C[7], a.C[3], a.C[4], Ts(a.First), Ts(a.Last), a.Scope });
+      CsvRow(ROLLW, new object[]{ nm, k, a.N, a.C[0], a.C[1], a.C[2], a.C[7], a.C[3], a.C[4], isrc ? (object)a.C[5] : "", isrc ? (object)a.C[6] : "", vu ? (object)a.C[5] : "", vu ? (object)a.C[6] : "", vu ? (object)a.C[8] : "",
+        rf ? (object)a.C[8] : "", nm == "traffic_lateral" ? (object)a.C[8] : "", fo ? (object)a.C[5] : "", fo ? (object)a.C[6] : "", fo ? (object)a.C[9] : "", Ts(a.First), Ts(a.Last), a.Scope });
       ROLLSESS += a.N; m.Remove(l[i].Key); }
     long r; ROLLED.TryGetValue(nm, out r); ROLLED[nm] = r + n;
   }
@@ -1312,10 +1321,11 @@ public static class FgEngine {
       if(!interim) n.C[oc]++;
       n.C[3] += sb; n.C[4] += rb; n.Add(0, pp); n.Add(1, dst); n.Add(2, pol); n.Add(3, sub);
       /* the firewall let it through: a session ending in client-rst / server-rst / timeout was still accepted (data
-         may have flowed before the reset), so it stays in the exposure inventory with its termination reason */
+         may have flowed before the reset), so it stays in the inventory with its termination reason. Whether a service is
+         REACHABLE needs an answer: a start line, a timeout with nothing back, or a bare reset (closed port) is none */
       if(!denied && !failed){
         FgAgg e = Get(TEXP, dst + "|" + pp); e.N += sess; e.Touch(ms); e.S0 = dst; e.S1 = pp; e.S2 = service; e.S3 = sub; e.S4 = G("tranip");
-        if(!interim) e.C[oc]++;
+        if(!interim){ e.C[oc]++; if(oc == 0 && act == "server-rst" && Has("rcvdbyte") && L("rcvdbyte") <= 60) e.C[8]++; }
         e.C[3] += sb; e.C[4] += rb; e.Add(0, src); e.Add(1, pol); e.Add(2, G("srccountry")); if(!interim) e.Add(3, act);
       }
     }
@@ -1334,7 +1344,8 @@ public static class FgEngine {
   static void FwIn(long ms, string src, string pp, string proto, bool answered){
     if(ms <= 0 || (proto != "6" && proto != "17") || pp == "500/udp" || pp == "4500/udp") return;
     FgPeer p = Peer(src); long c; p.InPorts.TryGetValue(pp, out c); if(c > 0 || p.InPorts.Count < 50) p.InPorts[pp] = c + 1;
-    if(answered) FWLISTEN[SCOPE + "\u0001" + pp] = true;
+    if(answered){ string lk = SCOPE + "\u0001" + pp;
+      if(!FWLISTEN.ContainsKey(lk)){ FWLISTEN[lk] = true; if(FWFLUSHED.Contains(lk)) FWLATE = true; } }
     uint t = (uint)((ms - L("duration") * 1000) / 1000);
     if(p.In.Count > 0 && p.In[p.In.Count - 1] == t) return;
     if(PEERTIMES >= PEERMAX){ PEERCAP = true; return; }
@@ -1343,9 +1354,11 @@ public static class FgEngine {
   static void FwOut(long ms, string src, string dst, string dport, string pp, string service, string proto, string act, bool interim, int oc, long sb, long rb, bool dstPub){
     if(proto != "6" && proto != "17") return;
     /* a session picked up mid-way (after a reboot or policy change) can be logged backwards: the firewall's own reply
-       looks like a new outbound session, but it leaves from a port the firewall listens on */
+       looks like a new outbound session, but it leaves from a port the firewall listens on. Which ports those are is only
+       known once every file is read, so Internet sessions are held per source port and settled by FwSettle / ConnectBacks.
+       The same port at both ends (NTP 123, 53 to 53) says nothing about direction and is left in.
+       Internal sessions need no such check: they count only towards admin ports, never a client's own port. */
     string from = G("srcport") + "/" + ProtoName(proto);
-    if(FWLISTEN.ContainsKey(SCOPE + "\u0001" + from)) return;
     long ts = L("sentbyte"), tr = L("rcvdbyte"), dur = L("duration");
     bool refused = !interim && oc == 0 && act == "server-rst" && tr <= 60;
     if(!dstPub){
@@ -1355,16 +1368,45 @@ public static class FgEngine {
       a.C[3] += sb; a.C[4] += rb; a.Add(0, dst); if(tr > 100) a.Cnt(1, dst);
       return;
     }
-    FgAgg o = Get(FWO, dst + "|" + pp); if(!interim) o.N++; o.Touch(ms); o.S0 = dst; o.S1 = pp; o.S2 = service; if(o.S3.Length == 0) o.S3 = G("dstcountry");
-    if(!interim) o.C[oc]++; if(refused) o.C[8]++;
-    o.C[3] += sb; o.C[4] += rb; if(ts > o.C[5]) o.C[5] = ts; if(tr > o.C[6]) o.C[6] = tr; if(dur > o.C[9]) o.C[9] = dur; o.Add(0, src);
+    string rk = SCOPE + "\u0001" + dst + "|" + pp + "|" + src, fk = SCOPE + "\u0001" + from; FgRow w; Dictionary<FgRow,FgPart> fp; FgPart o;
+    if(FWPARTN >= FWPARTMAX){ foreach(string k in FWPARTS.Keys) FWFLUSHED.Add(k); FwSettle(); }
+    if(!FWROWS.TryGetValue(rk, out w)){ w = new FgRow(); w.Dst = dst; w.Port = pp; w.Src = src; w.ScopeKey = SCOPE; w.Scope = SCOPELBL; FWROWS[rk] = w; }
+    w.Svc = service; if(w.Ctry.Length == 0) w.Ctry = G("dstcountry");
+    if(!FWPARTS.TryGetValue(fk, out fp)){ fp = new Dictionary<FgRow,FgPart>(); FWPARTS[fk] = fp; }
+    if(!fp.TryGetValue(w, out o)){ o = new FgPart(); fp[w] = o; FWPARTN++; }
+    o.Lines++; if(ms > 0){ if(ms < o.First) o.First = ms; if(ms > o.Last) o.Last = ms; }
+    if(!interim){ o.N++; if(oc == 0) o.Acc++; else if(oc == 2) o.Fail++; else o.NoRep++; } if(refused) o.Ref++;
+    o.S += sb; o.R += rb; if(ts > o.MaxS) o.MaxS = ts; if(tr > o.MaxR) o.MaxR = tr; if(dur > o.Dur) o.Dur = dur;
     if(pp == "500/udp" || pp == "4500/udp"){ if(tr > 0) Peer(dst).Ike = true; return; }
     if(ms <= 0 || interim || dport == "53" || dport == "853" || pp == "123/udp") return;
     FgPeer p = Peer(dst); uint t = (uint)((ms - dur * 1000) / 1000);
     /* a refused callback can repeat every second for weeks: keep one per minute, and every session that moved data */
-    if(ts <= 1000 && tr <= 1000 && p.Out.Count > 0 && Math.Abs((long)t - p.Out[p.Out.Count - 1].T) < 60) return;
+    if(ts <= 1000 && tr <= 1000) for(int i = p.Out.Count - 1; i >= 0 && i >= p.Out.Count - 8; i--) if(p.Out[i].Port == pp && Math.Abs((long)t - p.Out[i].T) < 60) return;
     if(p.Out.Count >= 100000){ PEERCAP = true; return; }
     FgOut x; x.T = t; x.Port = pp; x.From = from; x.S = ts; x.R = tr; p.Out.Add(x);
+  }
+  /* move the held outbound sessions into fw_outbound, leaving out those that left from a listening port. Runs at the end,
+     or earlier if the firewall contacted so many addresses that holding them would not fit in memory */
+  static Dictionary<string,FgRow> FWROWS = new Dictionary<string,FgRow>(StringComparer.Ordinal);
+  static Dictionary<string,Dictionary<FgRow,FgPart>> FWPARTS = new Dictionary<string,Dictionary<FgRow,FgPart>>(StringComparer.Ordinal);
+  static HashSet<string> FWFLUSHED = new HashSet<string>(StringComparer.Ordinal);
+  static int FWPARTN = 0, FWPARTMAX = 2000000; static bool FWLATE = false; static long FWREPLY = 0, FWREPLYMAX = 0; static string FWREPLYBIG = ""; static SortedDictionary<string,long> FWREPLYPORTS = new SortedDictionary<string,long>(StringComparer.Ordinal);
+  static void FwSettle(){
+    string sc = SCOPE, sl = SCOPELBL;
+    foreach(KeyValuePair<string,Dictionary<FgRow,FgPart>> f in FWPARTS){
+      bool listen = FWLISTEN.ContainsKey(f.Key); string pn = f.Key.Substring(f.Key.LastIndexOf('\u0001') + 1);
+      foreach(KeyValuePair<FgRow,FgPart> e in f.Value){
+        FgRow w = e.Key; FgPart p = e.Value;
+        if(listen && pn != w.Port){ if(p.MaxS + p.MaxR > FWREPLYMAX){ FWREPLYMAX = p.MaxS + p.MaxR; FWREPLYBIG = w.Dst + ":" + w.Port + " from source port " + pn + ", sent " + p.MaxS + " B, received " + p.MaxR + " B, last seen " + Ts(p.Last) + " UTC"; }
+          long c; FWREPLYPORTS.TryGetValue(pn, out c); FWREPLYPORTS[pn] = c + p.N; FWREPLY += p.N; continue; }
+        SCOPE = w.ScopeKey; SCOPELBL = w.Scope;
+        FgAgg o = Get(FWO, w.Dst + "|" + w.Port); o.N += p.N; if(p.First != long.MaxValue){ o.Touch(p.First); o.Touch(p.Last); }
+        o.S0 = w.Dst; o.S1 = w.Port; o.S2 = w.Svc; if(o.S3.Length == 0) o.S3 = w.Ctry;
+        o.C[0] += p.Acc; o.C[2] += p.Fail; o.C[7] += p.NoRep; o.C[8] += p.Ref; o.C[3] += p.S; o.C[4] += p.R;
+        if(p.MaxS > o.C[5]) o.C[5] = p.MaxS; if(p.MaxR > o.C[6]) o.C[6] = p.MaxR; if(p.Dur > o.C[9]) o.C[9] = p.Dur; o.Add(0, w.Src, p.Lines);
+      }
+    }
+    SCOPE = sc; SCOPELBL = sl; FWPARTS.Clear(); FWROWS.Clear(); FWPARTN = 0;
   }
   /* connect-back: the firewall opened a session to an address that had itself connected to a firewall service (SSL-VPN,
      admin GUI...) within the hour before. Evaluated after the whole run, on session START times: lines are written when
@@ -1376,7 +1418,7 @@ public static class FgEngine {
       long n = 0, s = 0, r = 0, maxS = 0, maxR = 0, gap = long.MaxValue, firstIn = 0, firstOut = 0; bool own = true;
       List<string> ports = new List<string>();
       foreach(FgOut o in p.Out){
-        if(FWLISTEN.ContainsKey(p.Key + "\u0001" + o.From)) continue;   // listener first seen later in the run
+        if(o.From != o.Port && FWLISTEN.ContainsKey(p.Key + "\u0001" + o.From)) continue;   // listener first seen later in the run
         int lo = 0, hi = p.In.Count; while(lo < hi){ int m = (lo + hi) / 2; if(p.In[m] <= o.T) lo = m + 1; else hi = m; }
         if(lo == 0 || (long)o.T - p.In[lo - 1] > CBWINDOW) continue;
         n++; s += o.S; r += o.R; if(o.S > maxS) maxS = o.S; if(o.R > maxR) maxR = o.R;
@@ -1406,9 +1448,13 @@ public static class FgEngine {
     if(toNet){ a.C[5] += sb; a.C[6] += rb; a.Cnt(6, dst); return; }
     a.Cnt(0, dst); if(rb > 0) a.Cnt(1, dst); a.Add(3, pp);
     a.C[3] += sb; if(dport == "3389" || dport == "5900") a.C[8] += rb; else a.C[4] += rb;   // remote-desktop screen traffic is not a file pull
-    if(rb > 100){
-      FgAgg p = Get(VPNP, ul + "|" + src + "|" + dst + "|" + pp); if(!interim) p.N++; p.Touch(ms); p.S0 = u; p.S1 = src; p.S2 = dst; p.S3 = pp;
-      p.C[0] = 1; p.C[3] += sb; p.C[4] += rb; p.Add(0, app);
+    /* did the host answer? judged on the session so far, not on this line: a last interval can be small or empty. When
+       the session first passes 100 bytes, its earlier (skipped) intervals are added too */
+    long tr = L("rcvdbyte");
+    if(Math.Max(tr, rb) > 100){
+      if(tr > rb && tr - rb <= 100){ rb = tr; sb = Math.Max(sb, L("sentbyte")); }
+      FgAgg p = Get(VPNP, ul + "|" + src + "|" + dst + "|" + pp); if(!interim){ p.N++; p.C[oc]++; } p.Touch(ms); p.S0 = u; p.S1 = src; p.S2 = dst; p.S3 = pp;
+      p.C[3] += sb; p.C[4] += rb; p.Add(0, app);
     }
   }
   static bool FallbackPub(string ip, ref bool fb){ fb = true; return IsPublic(ip); }
@@ -1625,6 +1671,7 @@ public static class FgEngine {
     CRASH = new Dictionary<string,FgAgg>(); ENDP = new Dictionary<string,FgAgg>(StringComparer.OrdinalIgnoreCase); ANOM = new Dictionary<string,FgAgg>(); SECR = new Dictionary<string,FgAgg>(); FWHIST = new Dictionary<string,FgAgg>();
     FWMODEL = ""; FWVER = ""; FWBUILD = ""; FWSRC = ""; FWMS = 0; FWCUR.Clear(); SSLBAD = 0; ANOMTL.Clear();
     FWO = new Dictionary<string,FgAgg>(); FWI = new Dictionary<string,FgAgg>(); VPNU = new Dictionary<string,FgAgg>(); VPNP = new Dictionary<string,FgAgg>();
+    FWROWS.Clear(); FWPARTS.Clear(); FWFLUSHED.Clear(); FWREPLYPORTS.Clear(); FWPARTN = 0; FWLATE = false; FWREPLY = 0; FWREPLYMAX = 0; FWREPLYBIG = ""; FWPARTMAX = Math.Max(10, (int)(2000000 * Math.Min(1.0, capScale > 0 ? capScale : 1)));
     PEERS.Clear(); FWLISTEN.Clear(); CBACK.Clear(); PEERTIMES = 0; PEERCAP = false; STARTLINES = 0; ENDLINES = 0; PRIVWAN = 0;
     CAPSCALE = capScale > 0 ? capScale : 1; LIMIT.Clear(); LIMNAME.Clear(); ROLLED.Clear(); ROLLSESS = 0; ROLLW = null; ROLLPATH = Path.Combine(outDir, stamp + "_traffic_rolled_up.csv");
     Limit(TDST, "traffic_public_dst", 200000); Limit(TSRC, "traffic_internal_src", 100000); Limit(TIN, "traffic_inbound_src", 300000); Limit(TEXP, "traffic_exposed", 100000);
@@ -1707,7 +1754,7 @@ public static class FgEngine {
       fa.N = fl; doneBytes += flen;
       if(progress.Length > 0){ try{ File.WriteAllText(progress, "File " + fi + "/" + files.Count + " done - " + LINES.ToString("N0") + " lines so far"); }catch{} }
     }
-    ConnectBacks();
+    FwSettle(); ConnectBacks();
     if(ROLLW != null){ ROLLW.Close(); ROLLW = null; }
     foreach(FgList l in lists) l.Close();
     Log("Parsed " + PARSED.ToString("N0") + " of " + LINES.ToString("N0") + " lines (" + SKIPPED + " skipped, " + OUTWIN + " outside window) in " + (DateTime.UtcNow - t0).TotalSeconds.ToString("0.0") + " s");
@@ -1737,7 +1784,7 @@ public static class FgEngine {
     sb.Append(",\"appRisky\":{\"blocked\":").Append(APPB).Append(",\"allowed\":").Append(APPA_).Append(",\"unknown\":").Append(APPU).Append("}");
     sb.Append(",\"ipsHigh\":{\"blocked\":").Append(IPSHB).Append(",\"allowed\":").Append(IPSHA).Append(",\"unknown\":").Append(IPSHU).Append("}");
     sb.Append(",\"configRisky\":").Append(CFGRISKY).Append(",\"roleFallbackSessions\":").Append(ROLEFALLBACK).Append(",\"sslBadCert\":").Append(SSLBAD)
-      .Append(",\"startLines\":").Append(STARTLINES).Append(",\"endLines\":").Append(ENDLINES).Append(",\"privateViaWan\":").Append(PRIVWAN).Append(",\"peerTimesCapped\":").Append(PEERCAP ? "true" : "false").Append(",\"rolledUp\":").Append(RolledJson())
+      .Append(",\"startLines\":").Append(STARTLINES).Append(",\"endLines\":").Append(ENDLINES).Append(",\"privateViaWan\":").Append(PRIVWAN).Append(",\"peerTimesCapped\":").Append(PEERCAP ? "true" : "false").Append(",\"fwReplies\":").Append(FWREPLY).Append(",\"fwReplyPorts\":").Append(J(ReplyPorts())).Append(",\"fwReplyLargest\":").Append(J(FWREPLYBIG)).Append(",\"fwRepliesLate\":").Append(FWLATE ? "true" : "false").Append(",\"rolledUp\":").Append(RolledJson())
       .Append(",\"dupFiles\":").Append(DUPFILES).Append(",\"dupBytes\":").Append(DUPBYTES).Append(",\"dupPaths\":").Append(DUPPATHS).Append(",\"countDuplicates\":").Append(COUNTDUP ? "true" : "false")
       .Append(",\"utcUnknown\":").Append(UTCUNKNOWN).Append(",\"utcAssumed\":").Append(UTCASSUMED).Append(",\"assumeTz\":").Append(J(ASSUMETZ)).Append("}");
     sb.Append(",\"scopes\":["); { bool fsc = true; foreach(KeyValuePair<string,long> kv in SCOPES){ if(!fsc) sb.Append(","); fsc = false; sb.Append("{\"device\":").Append(J(kv.Key)).Append(",\"lines\":").Append(kv.Value).Append("}"); } } sb.Append("]");
@@ -1795,6 +1842,7 @@ public static class FgEngine {
     }
     sb.Append("]}");
   }
+  static string ReplyPorts(){ List<KeyValuePair<string,long>> l = new List<KeyValuePair<string,long>>(FWREPLYPORTS); l.Sort(delegate(KeyValuePair<string,long> a, KeyValuePair<string,long> b){ int c = b.Value.CompareTo(a.Value); return c != 0 ? c : string.CompareOrdinal(a.Key, b.Key); }); StringBuilder b2 = new StringBuilder(); for(int i = 0; i < l.Count && i < 10; i++) b2.Append(i > 0 ? ", " : "").Append(l[i].Key).Append(" (").Append(l[i].Value).Append(")"); if(l.Count > 10) b2.Append(", +").Append(l.Count - 10).Append(" more"); return b2.ToString(); }
   static string RolledJson(){ StringBuilder b = new StringBuilder("{"); long n = 0; foreach(KeyValuePair<string,long> kv in ROLLED){ b.Append(J(kv.Key)).Append(":").Append(kv.Value).Append(","); n += kv.Value; } return b.Append("\"rows\":").Append(n).Append(",\"sessions\":").Append(ROLLSESS).Append("}").ToString(); }
   static string San(string s){ StringBuilder b = new StringBuilder(); foreach(char c in s){ b.Append(char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.' ? c : '-'); } return b.ToString(); }
   static long Lg(object[] r, int i){ return (i >= 0 && r[i] is long) ? (long)r[i] : 0; }
@@ -1914,9 +1962,9 @@ public static class FgEngine {
     foreach(FgAgg a in TIN.Values) t.Add(a.S0, a.S1, a.N, a.C[0], a.C[1], a.C[2], a.C[3], a.C[4], a.Top(0, 6), a.Top(1, 4), a.Top(2, 3), a.List(3), a.C[7], Ts(a.First), Ts(a.Last), a.Scope);
     t.SortCol2 = 3; t.Sort(); { int acc = t.Ix("Accepted"); t.Prio = delegate(object[] r){ return Lg(r, acc) > 0; }; } T.Add(t);
 
-    t = new FgTable("traffic_exposed", 3, "DstIP", "Port", "Service", "Sessions", "Sources", "TopSources", "Countries", "BytesFromInternet", "BytesToInternet", "Terminations", "Policies", "Subtype", "NATtoIP", "NoReply", "First_UTC", "Last_UTC", "Device");
-    foreach(FgAgg a in TEXP.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.Distinct(0), a.Top(0, 5), a.Top(2, 5), a.C[3], a.C[4], a.Top(3, 4), a.Top(1, 3), a.S3, a.S4, a.C[7], Ts(a.First), Ts(a.Last), a.Scope);
-    t.Sort(); T.Add(t);
+    t = new FgTable("traffic_exposed", 3, "DstIP", "Port", "Service", "Sessions", "Sources", "TopSources", "Countries", "BytesFromInternet", "BytesToInternet", "Terminations", "Policies", "Subtype", "NATtoIP", "NoReply", "Answered", "Refused", "First_UTC", "Last_UTC", "Device");
+    foreach(FgAgg a in TEXP.Values) t.Add(a.S0, a.S1, a.S2, a.N, a.Distinct(0), a.Top(0, 5), a.Top(2, 5), a.C[3], a.C[4], a.Top(3, 4), a.Top(1, 3), a.S3, a.S4, a.C[7], a.C[0] - a.C[8], a.C[8], Ts(a.First), Ts(a.Last), a.Scope);
+    t.Sort(); { int an = t.Ix("Answered"), re = t.Ix("Refused"), bt = t.Ix("BytesToInternet"); t.Prio = delegate(object[] r){ return Lg(r, an) > 0 || Lg(r, bt) > 60 * Lg(r, re); }; } T.Add(t);
 
     t = new FgTable("traffic_lateral", 1, "SrcIP", "Sessions", "Port", "Service", "Accepted", "Denied", "Failed", "Targets", "TopTargets", "Bytes", "Users", "TargetsAnswered", "NoReply", "ViaWan", "First_UTC", "Last_UTC", "Device");
     foreach(FgAgg a in TLAT.Values) t.Add(a.S0, a.N, a.S1, a.S2, a.C[0], a.C[1], a.C[2], a.Distinct(0), a.Top(0, 6), a.C[3] + a.C[4], a.Top(1, 3), a.Distinct(2), a.C[7], a.C[8], Ts(a.First), Ts(a.Last), a.Scope);
@@ -2035,7 +2083,7 @@ function bootLog(msg){
 window.onerror=function(msg,url,line){ bootLog("ONERROR line "+line+": "+msg); return false; };
 bootLog("script top-level reached");
 
-var APP_VERSION = "0.5.0";
+var APP_VERSION = "0.5.1";
 var APP_NAME = "FortiGate-Log-Analyzer";
 var MAXROWS = 6000;
 var DATA = null;                 // the loaded engine JSON
@@ -2544,8 +2592,9 @@ var RULES={
   traffic_internal_src:function(t,r,T){ if(n(t,r,"BytesOutInternet")>=GB) T.push([2,"HEAVY-UPLOADER"]);
     if(n(t,r,"PublicDsts")>=500) T.push([1,"FAN-OUT"]); if(n(t,r,"Denied")>=1000) T.push([1,"MANY-DENIES"]); },
   traffic_inbound_src:function(t,r,T){ if(n(t,r,"Accepted")>0) T.push([2,"ALLOWED-IN"]); if(n(t,r,"Denied")>=100) T.push([1,"SCANNER"]); },
-  traffic_exposed:function(t,r,T){ var p=String(v(t,r,"Port")).split("/")[0];
-    if({"22":1,"23":1,"3389":1,"445":1,"5985":1,"5986":1,"1433":1,"3306":1,"5900":1}[p]) T.push([3,"ADMIN-SERVICE-EXPOSED"]);
+  traffic_exposed:function(t,r,T){ var p=String(v(t,r,"Port")).split("/")[0], adm={"22":1,"23":1,"3389":1,"445":1,"5985":1,"5986":1,"1433":1,"3306":1,"5900":1}[p];
+    if(!answeredIn(t,r)){ if(adm) T.push([2,"ADMIN-PORT-ALLOWED"]); T.push([1,n(t,r,"Refused")?"REFUSED":(n(t,r,"Sessions")?"NO-ANSWER":"NOT-CONFIRMED")]); return; }
+    if(adm) T.push([3,"ADMIN-SERVICE-EXPOSED"]);
     else if(n(t,r,"Sources")>=20) T.push([2,"WIDELY-REACHED"]); else T.push([1,"EXPOSED"]); },
   traffic_lateral:function(t,r,T){ var k=n(t,r,"Targets"); if(k>=20) T.push([3,"SWEEP"]); else if(k>=10) T.push([2,"FAN-OUT"]); },
   traffic_big_sessions:function(t,r,T){ var s=n(t,r,"SentBytes");
@@ -2635,6 +2684,9 @@ function fmtSpan(h){ return h>=48?((h/24).toFixed(1)+" days"):(h.toFixed(1)+" h"
 /* findings over a table the JSON only previews must say so: rules see at most previewCap rows (priority rows are
    kept first by the engine, but counts across the table can still be short). Universal claims ("all blocked") are
    only made from the engine's full-data stats. */
+/* allowed inbound: did the service ever answer? Interim lines of a session still running count through their bytes; a bare
+   reset (60 bytes or less) does not. Runs before 0.5.1 have no Answered column - fall back to sessions with a reply */
+function answeredIn(t,r){ return t.ix["Answered"]!=null ? (n(t,r,"Answered")>0 || n(t,r,"BytesToInternet")>60*n(t,r,"Refused")) : n(t,r,"Sessions")>n(t,r,"NoReply"); }
 function part(t){ return (t.total>t.rows.length)?(" [from the "+nf(t.rows.length)+"-row preview of "+nf(t.total)+" rows - the engine keeps priority rows in the preview; counts here may be low, Open full CSV for all]"):""; }
 function stat3(name){ var s=(DATA&&DATA.stats&&DATA.stats[name])||null; return s?{b:+s.blocked||0, a:+s.allowed||0, u:+s.unknown||0, has:true}:{b:0,a:0,u:0,has:false}; }
 function buildFindings(){
@@ -2660,9 +2712,11 @@ function buildFindings(){
   if(DATA.stats && DATA.stats.roleFallbackSessions)
     addF(0,nf(DATA.stats.roleFallbackSessions)+" traffic sessions had no usable interface role - direction (Internet vs internal) was taken from the address class","FortiOS marks some interfaces (IPsec tunnels, loopbacks, zones) with role 'undefined'. VPN sessions are treated as internal; for the rest, public addresses count as Internet. If the site uses public address space internally, read the Traffic tables with that in mind.","trf","traffic_services","");
   var st5=DATA.stats||{};
-  if(st5.rolledUp && st5.rolledUp.rows) addF(0,nf(st5.rolledUp.rows)+" low-activity rows were moved out of the traffic tables to keep memory bounded (sweeps and Internet scans)","Nothing is lost: they are in the _traffic_rolled_up.csv of this run (table, key, sessions, outcomes, bytes, first / last). Rows with answered sessions and more bytes are kept first. An address that came back later starts a new row, so add the two for its total. IOC sweeps read every line and are not affected.","trf","traffic_services","");
+  if(st5.rolledUp && st5.rolledUp.rows) addF(0,nf(st5.rolledUp.rows)+" low-activity rows were moved out of the traffic tables to keep memory bounded (sweeps and Internet scans)","Their counts are in the _traffic_rolled_up.csv of this run (table, key, sessions, outcomes, every byte counter, first / last); their lists of sources, ports and users are not kept. Rows with answered sessions and more bytes are kept first. An address that came back later starts a new row, so add the two for its total. IOC sweeps read every line and are not affected.","trf","traffic_services","");
   if(st5.startLines && !st5.endLines) addF(2,nf(st5.startLines)+" session-start lines but no session-end lines - session counts and bytes are empty","The export holds only 'start' log lines (no bytes, no outcome). Export forward traffic without an action filter.","trf","traffic_actions","");
   if(st5.privateViaWan) addF(0,nf(st5.privateViaWan)+" sessions went to private addresses through a WAN port - counted as internal, not Internet","Partner sites and MPLS links look like this, and so does scanning of address ranges the firewall has no route for. The ViaWan column on Lateral shows who.","trf","traffic_lateral","");
+  if(st5.fwReplies) addF(0,nf(st5.fwReplies)+" firewall session"+(st5.fwReplies===1?"":"s")+" to the Internet left out as probable replies logged backwards","They leave from a port this firewall answers on, so they are taken as its replies to a client. Source ports (sessions): "+st5.fwReplyPorts+". A real session can use such a port by chance, so check the largest one left out: "+st5.fwReplyLargest+".","fw","fw_outbound","");
+  if(st5.fwRepliesLate) addF(1,"Some firewall replies may be counted as outbound sessions","The firewall contacted so many Internet addresses that its sessions had to be counted before every listening port was known. Check the source port in the raw log before relying on a Firewall to Internet row.","fw","fw_outbound","");
   if(st5.peerTimesCapped) addF(2,"The connect-back check hit its memory limit - some firewall sessions were not compared","Re-run with a narrower case window (also limit processing) to check each period fully.","fw","fw_connectback","");
   /* the firewall itself */
   t=tbl("fw_connectback"); var cb=[], cbk=[], cbd=0;
@@ -2832,11 +2886,12 @@ function buildFindings(){
   if(ups.length) addF(3,"Internet destinations receiving over 1 GB: "+topList(ups,3),"A destination fed by one internal host is more interesting than one fed by hundreds (that is usually a proxy or SaaS). "+BENIGN_UP,"trf","traffic_public_dst","");
   t=tbl("traffic_lateral"); var sw=[]; for(i=0;i<t.rows.length;i++){ if(t.flags[i].s>=3) sw.push(v(t,t.rows[i],"SrcIP")+" -> "+n(t,t.rows[i],"Targets")+" hosts on "+v(t,t.rows[i],"Port")); }
   if(sw.length) addF(3,"Internal hosts sweeping admin ports (SMB / RDP / WinRM / SSH): "+topList(sw,4),"One source reaching 20+ internal hosts on an admin port is scanning or lateral movement (or a management server - confirm).","trf","traffic_lateral","");
-  t=tbl("traffic_exposed"); var ex=[]; for(i=0;i<t.rows.length;i++){ if(t.flags[i].s>=2) ex.push(v(t,t.rows[i],"DstIP")+":"+v(t,t.rows[i],"Port")+" ("+n(t,t.rows[i],"Sources")+" srcs)"); }
+  t=tbl("traffic_exposed"); var ex=[], exn=[], exP=part(t); for(i=0;i<t.rows.length;i++){ if(t.flags[i].s>=2) (answeredIn(t,t.rows[i])?ex:exn).push(v(t,t.rows[i],"DstIP")+":"+v(t,t.rows[i],"Port")+" ("+n(t,t.rows[i],"Sources")+" srcs)"); }
   t=tbl("traffic_actions"); var fwdA=0, fwdD=0;
   for(i=0;i<t.rows.length;i++){ r=t.rows[i]; if(v(t,r,"Subtype")!=="forward") continue; if(/^(deny|block|blocked|drop|dropped|ip-conn)$/.test(v(t,r,"Action"))) fwdD+=n(t,r,"Sessions"); else fwdA+=n(t,r,"Sessions"); }
   if(fwdD>=100 && !fwdA) addF(2,"Forward traffic: "+nf(fwdD)+" sessions, every one denied - no accepted forward traffic is in these logs","Either the export was filtered to denied traffic, or the policies that pass traffic do not log it (logtraffic disabled / security-events only). Outbound exfiltration, C2 and lateral movement through the firewall cannot be judged from this - export forward traffic with action accept, or check the allow policies' logging.","trf","traffic_actions","");
-  if(ex.length) addF(3,"Services reachable from the Internet with accepted sessions: "+topList(ex,5),"Inbound sessions the firewall allowed from WAN (Terminations shows how they ended - a server reset still means the firewall let the session through). Admin services (RDP / SMB / SSH / WinRM) exposed this way are a common initial-access path."+part(t),"trf","traffic_exposed","");
+  if(ex.length) addF(3,"Services reachable from the Internet with answered sessions: "+topList(ex,5),"Inbound sessions the firewall allowed from WAN and the service answered (Terminations shows how they ended). Admin services (RDP / SMB / SSH / WinRM) exposed this way are a common initial-access path."+exP,"trf","traffic_exposed","");
+  if(exn.length) addF(2,"Admin ports the firewall lets in from the Internet, with no answer in these logs: "+topList(exn,5),"The policy allowed the attempts, but nothing came back, the port was closed, or the session end is not in the export. Not proof that the service was reachable - check the policy / VIP and whether the host was up."+exP,"trf","traffic_exposed","ADMIN-PORT-ALLOWED");
   /* security profiles */
   /* outcome totals come from the engine's full-data stats (every record, before any preview cap) */
   function outc(s){ return nf(s.a)+" allowed, "+nf(s.b)+" blocked"+(s.u?(", "+nf(s.u)+" with an unrecognised action (outcome unknown)"):""); }
@@ -3101,7 +3156,7 @@ var TABLE_NOTES={
   traffic_public_dst:"Outbound sessions to public addresses per destination (direction from the interface roles lan -> wan; private addresses routed out of a WAN port count as internal). Bytes use the per-interval deltas, so long sessions are not double-counted.",
   traffic_internal_src:"Per internal source: sessions, Internet upload / download, internal bytes, how many distinct destinations.",
   traffic_inbound_src:"Sessions arriving from WAN, per Internet source. Denied = blocked by policy (scanning); Accepted = let through and answered; NoReply = let through, nothing came back.",
-  traffic_exposed:"Internal destination:port pairs that accepted sessions from the Internet - what is actually exposed.",
+  traffic_exposed:"Internal destination:port pairs the firewall let Internet sessions through to. Answered = the service replied (actually reachable); NoReply = nothing came back; Refused = reset at once, the port was closed.",
   traffic_lateral:"Internal -> internal sessions on admin ports (SMB, RDP, WinRM, SSH, RPC, LDAP, Kerberos, SQL, VNC) per source and port. Only traffic that crosses the firewall is logged - same-subnet traffic never appears.",
   traffic_big_sessions:"The 500 largest single outbound sessions by bytes sent.",
   utm_app:"Application-control detections per application and internal host. Remote.Access / Proxy / P2P categories are flagged; allowed ones higher than blocked.",
@@ -3203,8 +3258,8 @@ var FLAG_TIPS={
   "UNKNOWN-PEER":"IKE from a peer no tunnel is configured for - Internet scanning","PASSWORD-SPRAY":"One source failing for 5+ different users","MANY-FAILURES":"20+ authentication failures",
   "BULK-UPLOAD":"1 GB+ sent to one destination / in one session - possible exfiltration","LARGE-UPLOAD":"100 MB+ sent","SASE-PROXY":"Egress through a forward proxy / SASE - not scored as an upload",
   "HEAVY-UPLOADER":"An internal host that sent 1 GB+ to the Internet","FAN-OUT":"Many destinations from one source","SWEEP":"One source trying 20+ internal hosts on one admin port, or a VPN client trying 100+ addresses that mostly never answer - scanning / lateral movement",
-  "ALLOWED-IN":"An Internet source whose sessions the firewall accepted","SCANNER":"100+ denied sessions from one Internet source","ADMIN-SERVICE-EXPOSED":"RDP / SMB / SSH / WinRM / SQL / VNC accepting sessions from the Internet",
-  "WIDELY-REACHED":"A service reached from 20+ Internet sources","EXPOSED":"A service that accepted Internet sessions","MALWARE-ALLOWED":"Malware detected but let through (monitor / passthrough) - the file reached the host",
+  "ALLOWED-IN":"An Internet source whose sessions the firewall accepted","SCANNER":"100+ denied sessions from one Internet source","ADMIN-SERVICE-EXPOSED":"RDP / SMB / SSH / WinRM / SQL / VNC answering sessions from the Internet",
+  "WIDELY-REACHED":"A service reached from 20+ Internet sources","EXPOSED":"A service that answered Internet sessions","ADMIN-PORT-ALLOWED":"The firewall lets Internet sessions through to an admin port, but no answer is in these logs","NO-ANSWER":"Let through, nothing came back","REFUSED":"Let through, the host reset it at once (closed port)","NOT-CONFIRMED":"Only session-start or interim lines - no end line says whether it was answered","MALWARE-ALLOWED":"Malware detected but let through (monitor / passthrough) - the file reached the host",
   "MALWARE-BLOCKED":"Malware detected and blocked","OUTCOME-UNKNOWN":"An action this app does not recognise - read the Action column; never assumed blocked","NOT-BLOCKED":"An IPS signature with allowed events",
   "BAD-CATEGORY-ALLOWED":"A malicious / phishing / C2 / proxy-avoidance site that was reached","BAD-CATEGORY-BLOCKED":"A malicious-category site that was blocked","BAD-CATEGORY":"A malicious-category site",
   "READ-FAILED":"The file could not be read - its lines are missing from every table","PARTIAL-READ":"The file was only partly decoded - lines after the error are missing","NOT-FORTIGATE":"Not a FortiGate key=value log - skipped",
@@ -3333,7 +3388,8 @@ function thruOf(t,r){
   if(t.ix["Success"]!=null) return n(t,r,"Success")>0;
   if(t.name==="admin_sessions") return v(t,r,"Event")==="login ok";
   if(t.name==="vpn_events") return v(t,r,"Action")==="tunnel-up";
-  if(t.name==="traffic_exposed" || t.name==="traffic_big_sessions") return true;
+  if(t.name==="traffic_exposed") return answeredIn(t,r);
+  if(t.name==="traffic_big_sessions") return true;
   return null;
 }
 function ctryCol(t){ return t.ix["Country"]!=null?t.ix["Country"]:(t.ix["SrcCountry"]!=null?t.ix["SrcCountry"]:null); }

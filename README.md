@@ -6,7 +6,7 @@ A single-file Windows GUI (HTA) for triaging **FortiGate / FortiOS logs exactly 
 - **What changed?** Every configuration change (path, object, old -> new attributes, who, from where), with admin-account, VIP, policy and logging changes flagged.
 - **Who came in over VPN, and what did they do?** Per VPN user: internal addresses tried and answered, data pulled per host, remote execution, Internet relay. SSL-VPN and PPTP logins per user and source country, password guessing, shared / generic accounts (guest, test, admin...), the device FortiClient reported for each connection (default Windows Server names and public client addresses flagged), and IPsec peers (including Internet IKE scanning).
 - **Is the firewall itself compromised?** Sessions the appliance opened on its own: back to an Internet address that had just reached its SSL-VPN or admin port, into the internal network on admin ports, large uploads and unanswered callbacks. SSL-VPN daemon (sslvpnd) crashes - Fortinet's published exploitation indicator - and every FortiOS version the logs reveal (crash dumps, upgrades) checked against FortiOS vulnerabilities exploited in the wild; admin accounts created and later deleted after Internet logins, MFA removed, the config file downloaded.
-- **What was exposed, and what left?** Inbound sessions accepted from the Internet, internal admin-port fan-out (lateral movement), the largest uploads, and Internet destinations by bytes out.
+- **What was exposed, and what left?** Services that answered sessions from the Internet, internal admin-port fan-out (lateral movement), the largest uploads, and Internet destinations by bytes out.
 - **What did the security profiles catch?** Antivirus, IPS, application control (remote-access tools, remote execution such as WMI process creation / PsExec / PowerShell, and ping sweeps flagged), web filter, SSL inspection (servers with blocklisted certificates such as Ransomware C&C) and DoS-policy anomalies.
 - **When?** The Activity over time tab charts admin and VPN logins (success / fail, by method), traffic volume, sessions, malware and other security-profile events, config changes and IOC hits per hour or day - with export coverage gaps hatched so missing data never reads as quiet.
 
@@ -20,7 +20,7 @@ The `.hta` is the launcher and the viewer. A PowerShell engine is embedded in it
 |---|---|
 | `<host>-FortiGate-<stamp>.json` | Every table as a preview of up to 6000 rows, with true totals and full-data outcome counts - what the viewer loads. Priority rows (allowed malware, risky config changes, admin logins from the Internet, accepted inbound sources...) are always kept first. |
 | `<stamp>_<table>.csv` | Every table in full (Open full CSV in the viewer). Event lists stream to disk while the logs are read, so nothing is dropped. |
-| `<stamp>_traffic_rolled_up.csv` | Only on very large inputs: the least significant traffic rows (unanswered probes, denied scans), moved out of memory so nothing is lost. |
+| `<stamp>_traffic_rolled_up.csv` | Only on very large inputs: the least significant traffic rows (unanswered probes, denied scans), moved out of memory. Keeps their session, outcome and byte counts, not their lists of sources, ports and users. |
 | `runinfo.json` | Family provenance entry (app, host, input, files, triage summary) |
 
 Output goes to `_Processed\<host>\FortiGate-Log-Analyzer\` next to the app. Flag rules and findings live in the viewer, so they can change without reprocessing.
